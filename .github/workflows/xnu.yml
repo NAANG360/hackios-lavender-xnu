@@ -581,7 +581,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/sweetgl"
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name lavender-sweetgl-a512 --dir "$RUNNER_TEMP/sweetgl"
           if [ -s "$RUNNER_TEMP/sweetgl/SHA256SUMS" ]; then
-            (cd "$RUNNER_TEMP/sweetgl" && sha256sum -c SHA256SUMS)
+            (cd "$RUNNER_TEMP/sweetgl" && sed 's|  .*/|  |' SHA256SUMS | sha256sum -c -)
           fi
           test -s "$RUNNER_TEMP/sweetgl/sweetgl.dylib" || { echo "::error::sweetgl.dylib missing from lavender-sweetgl-a512 (run $RUN_ID)"; exit 1; }
           echo "SWEETGL_DYLIB=$RUNNER_TEMP/sweetgl/sweetgl.dylib" >> "$GITHUB_ENV"
