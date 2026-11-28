@@ -10,10 +10,11 @@ import hashlib, os, struct, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adt  # noqa: E402
 
-# Dual-bank lavender 3GB+ span: lower [0x40000000, 0x85600000) + upper [0xA0400000, 0xE6000000).
+# Dual-bank lavender 3GB+ span: lower [0x42000000, 0x85600000) + upper [0xA0400000, 0xE6000000).
+# Starts at 0x42000000 (32 MiB L2-aligned) so it clears Qualcomm ABL's shim+embedded Image at 0x40080000..~0x41280000.
 # XNU patch 0711 keeps Qualcomm's reserved carve-out [0x85600000, 0xA0400000) unmapped & skipped.
-PHYS_BASE = 0x40000000
-MEM_SIZE = 0xa6000000  # 2656 MiB span -> 2226 MiB (~2.17 GiB) usable after 430 MiB carve-out hole
+PHYS_BASE = 0x42000000
+MEM_SIZE = 0xa4000000  # 2624 MiB span -> 2194 MiB (~2.14 GiB) usable after 430 MiB carve-out hole
 # /arm-io children are relative to this; it must not be 0 (serial_init bails)
 SOC_BASE = 0x01000000
 

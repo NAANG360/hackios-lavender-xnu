@@ -212,11 +212,21 @@ const char *loader_boot(uintptr_t dtb)
 	con_hex("VIRT", p->virt_base);
 	con_hex("ENTRY", p->entry_va);
 
+	/* Compute actual payload end (avoid the 128 MiB sentinel rd_end on embedded Images). */
+	uintptr_t payload_end = rd_start + p->adt_off + p->adt_size;
+	for (uint32_t i = 0; i < p->nsegs; i++) {
+		uintptr_t seg_end = rd_start + p->segs[i].file_off + p->segs[i].file_size;
+		if (seg_end > payload_end)
+			payload_end = seg_end;
+	}
+	if (payload_end > rd_end)
+		payload_end = rd_end;
+
 	/* The payload must not overlap where the kernel, ADT, and boot_args are written. */
 	uintptr_t adt_pa_chk = p->kernel_end + pa_of_va_base;
 	uintptr_t ba_pa_chk = (adt_pa_chk + p->adt_size + PAGE_16K - 1) & ~(PAGE_16K - 1);
 	uintptr_t top_chk = ba_pa_chk + PAGE_16K;
-	if (rd_end > p->phys_base && rd_start < top_chk)
+	if (payload_end > p->phys_base && rd_start < top_chk)
 		return "ramdisk overlaps kernel memory";
 #ifdef BOARD_LAVENDER
 	if (p->phys_base < 0x85600000UL && top_chk > 0x85600000UL)
