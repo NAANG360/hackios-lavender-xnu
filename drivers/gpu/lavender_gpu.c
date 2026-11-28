@@ -2674,6 +2674,17 @@ lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
 	return 0;
 }
 
+void
+lavender_gpu_flush_phys(uint64_t pa, uint64_t len)
+{
+	while (len > 0) {
+		unsigned chunk = len > 0x10000000ULL ? 0x10000000U : (unsigned)len;
+		flush_dcache64((addr64_t)pa, chunk, TRUE);
+		pa += chunk;
+		len -= chunk;
+	}
+}
+
 static void
 lav_service_start(int selftest)
 {
