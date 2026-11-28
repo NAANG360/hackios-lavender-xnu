@@ -172,3 +172,60 @@ index ca337f1..4d3d385 100644
  	/*
  	 * Setup the V=P bootstrap mapping
  	 * x5 - total number of L2 entries to allocate
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 6394730..f72bd22 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -1535,6 +1535,9 @@ pmap_startup(
+ 
+ 	absolutetime_to_nanoseconds(mach_absolute_time(), &start_ns);
+ 	vm_pages_count = 0;
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	unsigned int lav_hole_pages = 0;
++#endif
+ 	for (i = 0; i < npages; i++) {
+ 		/* Did we run out of pages? */
+ 		if (!pmap_next_page(&phys_page)) {
+@@ -1557,6 +1560,30 @@ pmap_startup(
+ 			patch_low_glo_vm_page_info((void *)vm_page_array_beginning_addr,
+ 			    (void *)vm_page_array_ending_addr, vm_first_phys_ppnum);
+ 		}
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++		/*
++		 * On arm64, VM_PAGE_GET_PHYS_PAGE(&vm_pages[i]) is strictly
++		 * (i + vm_first_phys_ppnum). When pmap_next_page() skips over
++		 * Qualcomm's unmapped carve-out hole [0x85600000, 0xA0400000),
++		 * retire the hole's vm_pages[] slots (NOT_ON_Q, busy, error,
++		 * never released to free lists) and advance i to match phys_page.
++		 */
++		{
++			unsigned int target_i = phys_page - vm_first_phys_ppnum;
++			if (target_i >= npages) {
++				break;
++			}
++			while (i < target_i) {
++				bzero(&vm_pages[i], sizeof(vm_pages[i]));
++				vm_pages[i].vmp_offset = (vm_object_offset_t)-1;
++				vm_pages[i].vmp_busy = TRUE;
++				vm_pages[i].vmp_error = TRUE;
++				++i;
++				++vm_pages_count;
++				++lav_hole_pages;
++			}
++		}
++#endif
+ #endif /* defined(__arm64__) */
+ 
+ #if defined(__x86_64__)
+@@ -1574,7 +1601,11 @@ pmap_startup(
+ 			vm_page_release_startup(&vm_pages[i]);
+ 		}
+ 	}
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	vm_page_pages = vm_pages_count - lav_hole_pages; /* exclude unmapped carve-out hole */
++#else
+ 	vm_page_pages = vm_pages_count; /* used to report to user space */
++#endif
+ 
+ 	if (!vm_himemory_mode) {
+ 		do {
