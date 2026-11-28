@@ -9,10 +9,10 @@ diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
 index 27ba2d6..9c1a40e 100644
 --- a/osfmk/arm64/sweet_early.c
 +++ b/osfmk/arm64/sweet_early.c
-@@ -110,6 +110,19 @@ sweet_early_mark(unsigned int stage, const char *label)
+@@ -110,6 +110,18 @@ sweet_early_mark(unsigned int stage, const char *label)
  	sweet_early_putc('\n');
  }
-
+ 
 +#if defined(ARM64_BOARD_CONFIG_LAVENDER) || defined(LAVENDER)
 +static void
 +sweet_early_hex64(uint64_t val)
@@ -28,7 +28,7 @@ index 27ba2d6..9c1a40e 100644
  void
  sweet_early_panic(const char *fmt, va_list *args)
  {
-@@ -128,6 +141,24 @@ sweet_early_panic(const char *fmt, va_list *args)
+@@ -128,6 +140,24 @@ sweet_early_panic(const char *fmt, va_list *args)
  	_doprnt(fmt, &copy, sweet_early_putc, 16);
  	va_end(copy);
  	sweet_early_putc('\n');
