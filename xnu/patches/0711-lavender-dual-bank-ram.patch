@@ -1,17 +1,17 @@
 From: port_ios lavender
-Subject: [PATCH 0711] lavender: dual-bank 2.17 GiB RAM with unmapped Qualcomm carve-out hole [0x85600000, 0xA0400000)
+Subject: [PATCH 0711] lavender: dual-bank 2.00 GiB RAM with 32 MiB-aligned carve-out hole [0x84000000, 0xA2000000)
 
-Exposes both SDM660 lavender DRAM banks ([0x40000000, 0x85600000) lower and
-[0xA0400000, 0xE6000000) upper, ~2,226 MiB / 2.17 GiB usable) while safely
-excluding Qualcomm's reserved carve-out [0x85600000, 0xA0400000) (wlan_msa_guard,
+Exposes both SDM660 lavender DRAM banks ([0x42000000, 0x84000000) lower and
+[0xA2000000, 0xE0000000) upper, 2,048 MiB / 2.00 GiB usable) while safely
+excluding Qualcomm's reserved carve-out [0x84000000, 0xA2000000) (wlan_msa_guard,
 TZ/Hyp removed_regions, modem/ADSP/CDSP firmware, live splash framebuffer
 0x9D400000, and pstore):
 - start.s: cap early 32 MiB L2 bootstrap tables at 0x84000000 (strictly below
-  0x85600000) so Cortex-A73 speculative prefetch cannot touch TZ/XPU.
-- arm_vm_init.c: split arm_vm_physmap_slide() around [0x85600000, 0xA0400000)
-  so the hole has zero physmap PTEs, and subtract the 430 MiB hole from
+  0x84000000) so Cortex-A73 speculative prefetch cannot touch TZ/XPU.
+- arm_vm_init.c: split arm_vm_physmap_slide() around [0x84000000, 0xA2000000)
+  so the hole has zero physmap PTEs, and subtract the 480 MiB hole from
   sane_size, max_mem, and max_mem_actual.
-- pmap_data.h: exclude [0x85600000, 0xA0400000) from pa_valid() so FB_BASE
+- pmap_data.h: exclude [0x84000000, 0xA2000000) from pa_valid() so FB_BASE
   (0x9D400000) and carve-outs remain non-managed I/O without tripping
   pmap_panic_dev_wimg_on_managed.
 - pmap.c: subtract the hole in initialize_ram_ranges() and skip it in
@@ -26,8 +26,8 @@ index 00568d3..7630487 100644
   * as this code is called while kernel boot up is single threaded.
   */
 +#if defined(ARM64_BOARD_CONFIG_LAVENDER)
-+#define LAV_PMAP_HOLE_START 0x85600000ULL
-+#define LAV_PMAP_HOLE_END   0xA0400000ULL
++#define LAV_PMAP_HOLE_START 0x84000000ULL
++#define LAV_PMAP_HOLE_END   0xA2000000ULL
 +#endif
 +
  static void
@@ -68,7 +68,7 @@ index 2883f63..3243d16 100644
  pa_valid(pmap_paddr_t pa)
  {
 +#if defined(ARM64_BOARD_CONFIG_LAVENDER)
-+	if (pa >= 0x85600000ULL && pa < 0xA0400000ULL) {
++	if (pa >= 0x84000000ULL && pa < 0xA2000000ULL) {
 +		return false;
 +	}
 +#endif
@@ -84,8 +84,8 @@ index 65ff160..8ead650 100644
  #else
  
 +#if defined(ARM64_BOARD_CONFIG_LAVENDER)
-+#define LAV_RAM_HOLE_START 0x85600000ULL
-+#define LAV_RAM_HOLE_END   0xA0400000ULL
++#define LAV_RAM_HOLE_START 0x84000000ULL
++#define LAV_RAM_HOLE_END   0xA2000000ULL
 +#define LAV_RAM_HOLE_SIZE  (LAV_RAM_HOLE_END - LAV_RAM_HOLE_START)
 +#endif
 +
@@ -154,9 +154,9 @@ index ca337f1..4d3d385 100644
  
 +#if defined(ARM64_BOARD_CONFIG_LAVENDER)
 +	/*
-+	 * Never map Qualcomm's reserved carve-out [0x85600000, 0xA0400000) in the
++	 * Never map Qualcomm's reserved carve-out [0x84000000, 0xA2000000) in the
 +	 * 32 MiB L2 bootstrap tables: cap the early bootstrap map at 0x84000000
-+	 * (the last 32 MiB boundary strictly below 0x85600000) so the Cortex-A73
++	 * (the last 32 MiB boundary strictly below 0x84000000) so the Cortex-A73
 +	 * prefetcher cannot speculatively read TrustZone/XPU memory.
 +	 */
 +	MOV64	x10, 0x84000000
@@ -194,7 +194,7 @@ index 6394730..f72bd22 100644
 +		/*
 +		 * On arm64, VM_PAGE_GET_PHYS_PAGE(&vm_pages[i]) is strictly
 +		 * (i + vm_first_phys_ppnum). When pmap_next_page() skips over
-+		 * Qualcomm's unmapped carve-out hole [0x85600000, 0xA0400000),
++		 * Qualcomm's unmapped carve-out hole [0x84000000, 0xA2000000),
 +		 * retire the hole's vm_pages[] slots (NOT_ON_Q, busy, error,
 +		 * never released to free lists) and advance i to match phys_page.
 +		 */

@@ -1,0 +1,55 @@
+From: port_ios lavender
+Subject: [PATCH 0712] lavender: dump MPIDR/ESR/ELR/FAR in sweet_early_panic()
+
+When an early panic or SError ("Unhandled implementation specific error") fires
+on lavender, print MPIDR_EL1, ESR_EL1, ELR_EL1, and FAR_EL1 directly to the
+framebuffer console before halting so the faulting CPU and address are visible.
+
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 27ba2d6..9c1a40e 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -110,6 +110,19 @@ sweet_early_mark(unsigned int stage, const char *label)
+ 	sweet_early_putc('\n');
+ }
+
++#if defined(ARM64_BOARD_CONFIG_LAVENDER) || defined(LAVENDER)
++static void
++sweet_early_hex64(uint64_t val)
++{
++	static const char hex[] = "0123456789abcdef";
++	sweet_early_string("0x");
++	for (int shift = 60; shift >= 0; shift -= 4) {
++		sweet_early_putc(hex[(val >> shift) & 0xfu]);
++	}
++}
++#endif
++
+ void
+ sweet_early_panic(const char *fmt, va_list *args)
+ {
+@@ -128,6 +141,24 @@ sweet_early_panic(const char *fmt, va_list *args)
+ 	_doprnt(fmt, &copy, sweet_early_putc, 16);
+ 	va_end(copy);
+ 	sweet_early_putc('\n');
++#if defined(ARM64_BOARD_CONFIG_LAVENDER) || defined(LAVENDER)
++	{
++		uint64_t mpidr = 0, esr = 0, elr = 0, far = 0;
++		__asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
++		__asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
++		__asm__ volatile("mrs %0, elr_el1" : "=r"(elr));
++		__asm__ volatile("mrs %0, far_el1" : "=r"(far));
++		sweet_early_string("REGS: MPIDR=");
++		sweet_early_hex64(mpidr & 0xffffULL);
++		sweet_early_string(" ESR=");
++		sweet_early_hex64(esr);
++		sweet_early_string("\n      ELR=");
++		sweet_early_hex64(elr);
++		sweet_early_string(" FAR=");
++		sweet_early_hex64(far);
++		sweet_early_putc('\n');
++	}
++#endif
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ #if defined(ARM64_BOARD_CONFIG_SANTONI) || defined(SANTONI) || defined(ARM64_BOARD_CONFIG_LAVENDER) || defined(LAVENDER)
+ 	for (;;) {

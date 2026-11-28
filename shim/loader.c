@@ -229,7 +229,7 @@ const char *loader_boot(uintptr_t dtb)
 	if (payload_end > p->phys_base && rd_start < top_chk)
 		return "ramdisk overlaps kernel memory";
 #ifdef BOARD_LAVENDER
-	if (p->phys_base < 0x85600000UL && top_chk > 0x85600000UL)
+	if (p->phys_base < 0x84000000UL && top_chk > 0x84000000UL)
 		return "kernel data crosses Qualcomm reserved hole";
 #endif
 
