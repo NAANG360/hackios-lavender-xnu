@@ -86,6 +86,19 @@ sweet_drm_log(const char *fmt, ...)
 	(void)write(fd, line, n);
 }
 
+/*
+ * Mesa's gallium state tracker calls fscreen->get_param() unconditionally
+ * during st_api_create_context() (ST_MANAGER_BROKEN_INVALIDATE). Leaving it
+ * NULL on a calloc'ed pipe_frontend_screen jumps to pc=0x0 on context init.
+ */
+static int
+sweetgl_get_param(struct pipe_frontend_screen *fs, enum st_manager_param param)
+{
+	(void)fs;
+	(void)param;
+	return 0;
+}
+
 bool
 sweetgl_init(void)
 {
@@ -115,6 +128,7 @@ sweetgl_init(void)
 			} else {
 				fscreen = calloc(1, sizeof(*fscreen));
 				fscreen->screen = screen;
+				fscreen->get_param = sweetgl_get_param;
 				sweetgl_image_hooks(fscreen);  /* before any context: st checks them at creation */
 				sweet_drm_log("sweetgl: screen %s (%s)", screen->get_name(screen),
 				    screen->get_vendor(screen));
@@ -145,6 +159,7 @@ sweetgl_create(int api, struct sweetgl_ctx *share)
 	};
 	enum st_context_error err = ST_CONTEXT_SUCCESS;
 	struct st_context *st = st_api_create_context(fscreen, &attribs, &err, share ? share->st : NULL);
+	sweet_drm_log("sweetgl: GLES %d.%d context -> %p (err %d)", attribs.major, attribs.minor, (void *)st, err);
 	if (st == NULL) {
 		sweet_drm_log("sweetgl: GLES %d context failed: %d", attribs.major, err);
 		return NULL;
