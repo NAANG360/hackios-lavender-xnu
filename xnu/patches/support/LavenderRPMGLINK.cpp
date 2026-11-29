@@ -61,8 +61,8 @@ OSDefineMetaClassAndStructors(LavenderRPMGLINK,IOService);
 static LavenderRPMGLINK *gLavenderRPMGLINK=nullptr;
 
 IOService *LavenderRPMGLINK::probe(IOService *provider,SInt32 *score) {
-    int enabled=1;
-    if(PE_parse_boot_argn("lavenderrpm",&enabled,sizeof(enabled))&&!enabled)return nullptr;
+    int enabled=0;
+    if(!PE_parse_boot_argn("lavenderrpm",&enabled,sizeof(enabled))||!enabled)return nullptr;
     if(!provider)return nullptr;
     if(score)*score=1000;
     return this;
