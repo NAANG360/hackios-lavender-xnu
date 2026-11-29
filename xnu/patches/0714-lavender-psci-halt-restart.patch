@@ -1,0 +1,68 @@
+From: port_ios lavender
+Subject: [PATCH 0714] lavender: wire PE_halt_restart to ARM PSCI SYSTEM_OFF and SYSTEM_RESET
+
+Without a PE_halt_restart handler, iOS Slide-to-Power-Off and reboot time out
+at IOPlatformExpert.cpp:893 with "Halt/Restart Timed Out". Register a PSCI
+SMC handler in SweetPlatformExpert::start() to invoke PSCI SYSTEM_OFF
+(0x84000008) on halt and SYSTEM_RESET (0x84000009) on restart.
+
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -9,6 +9,42 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
++
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++static int
++sweet_psci_halt_restart(unsigned int type)
++{
++	uint64_t fn;
++
++	switch (type) {
++	case kPEHaltCPU:
++	case kPEUPSDelayHaltCPU:
++		fn = 0x84000008ULL; /* PSCI_0_2_FN_SYSTEM_OFF */
++		break;
++	case kPERestartCPU:
++	case kPEPanicRestartCPU:
++		fn = 0x84000009ULL; /* PSCI_0_2_FN_SYSTEM_RESET */
++		break;
++	default:
++		return -1;
++	}
++	IOLog("SWEET: PSCI %s (type=%u fn=%#llx)\n",
++	    fn == 0x84000008ULL ? "SYSTEM_OFF" : "SYSTEM_RESET",
++	    type, (unsigned long long)fn);
++	__asm__ volatile ("msr daifset, #0xf" ::: "memory");
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t x1 __asm__("x1") = 0;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++	__asm__ volatile (
++		"smc #0"
++		: "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
++		:
++		: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++		  "x12", "x13", "x14", "x15", "x16", "x17", "memory"
++	);
++	for (;;) {
++		__asm__ volatile ("wfi");
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_LAVENDER */
+
+ class SweetPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(SweetPlatformExpert);
+@@ -31,6 +67,9 @@ SweetPlatformExpert::start(IOService *provider)
+ 	if (!IODTPlatformExpert::start(provider)) {
+ 		return false;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	PE_halt_restart = sweet_psci_halt_restart;
++#endif
+ 	registerService();
+ 	IOLog("SWEET: platform expert registered\n");
+ 	return true;

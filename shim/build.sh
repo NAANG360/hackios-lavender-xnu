@@ -110,7 +110,8 @@ fi
 PANEL_NOCONSOLE="${PANEL_NOCONSOLE:-0}"
 [ "$PANEL_NOCONSOLE" = 1 ] && DISPLAY_ARGS="$DISPLAY_ARGS sweetfb_noconsole=1"
 SERIAL_NUM=$([ "$BOARD_LC" = "lavender" ] && echo 1 || echo 3)
-CMDLINE="debug=0x14e serial=$SERIAL_NUM $DISPLAY_ARGS ${KPRINTF_SPAM}sweetfb_native=1 sweetcpufreq=0 sweetbattery=0 rd=$ROOTDEV -v keepsyms=1 $BOARD_LC $EXTRA_CMDLINE"
+BATTERY_ARG=$([ "$BOARD_LC" = "lavender" ] && echo "${SWEETBATTERY:-1}" || echo 0)
+CMDLINE="debug=0x14e serial=$SERIAL_NUM $DISPLAY_ARGS ${KPRINTF_SPAM}sweetfb_native=1 sweetcpufreq=0 sweetbattery=$BATTERY_ARG rd=$ROOTDEV -v keepsyms=1 $BOARD_LC $EXTRA_CMDLINE"
 
 # Ensure a minimal ramdisk.bin is always present
 if command -v cpio >/dev/null 2>&1; then
