@@ -2,7 +2,7 @@ From: port_ios lavender
 Subject: [PATCH 0715] lavender: PM660 FG Gen3 and SMB2 battery gauge over SPMI arbiter v3
 
 Poll PM660 FG_BATT_SOC (0x4009), FG_BATT_INFO VBATT/IBATT (0x41a0..0x41a3),
-and SMB2 USBIN/CHGR status (0x1308, 0x1006) on SID 0 via the read-only
+and SMB2 USBIN/CHGR status (0x1310, 0x1006) on SID 0 via the read-only
 sweet_spmi_lavender_read() helper, publishing real battery percentage,
 voltage, current, and charging state to IOPMPowerSource.
 
@@ -19,7 +19,7 @@ diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.c
  /* bsd/dev/sweet_i2c1.c: topaz battery bus (QUP0 SE1) */
  extern "C" int sweet_i2c1_init(void);
  extern "C" int sweet_cpufreq_max(void);    /* bsd/dev/sweet_cpufreq.c */
-@@ -38,6 +41,9 @@ private:
+@@ -38,6 +41,9 @@
  	    bool capable, bool charging, bool full, bool measured, bool currentValid);
  	void poll(void);
  	bool pollTopaz(void);
@@ -29,18 +29,18 @@ diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.c
  	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
  	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
  	static bool readWord(unsigned address, uint16_t *value);
-@@ -257,9 +263,75 @@ SweetBattery::pollTopaz(void)
+@@ -257,9 +263,70 @@
  	return true;
  }
-
+ 
 +#if defined(ARM64_BOARD_CONFIG_LAVENDER)
 +/*
-+ * lavender (SDM660, PM660 on SID 0): read-only FG Gen3 + SMB2 polling over
-+ * SPMI arbiter v3 via sweet_spmi_lavender_read().
++ * lavender (SDM660, PM660 on SID 0, verified in lavender_dtb.bin): read-only
++ * FG Gen3 + SMB2 polling over SPMI arbiter v3 via sweet_spmi_lavender_read().
 + *   0x4009: FG_BATT_SOC_MONOTONIC_SOC (0..255 -> 0..100%)
 + *   0x41a0..0x41a1: FG_BATT_INFO_VBATT (122.07 uV/LSB)
 + *   0x41a2..0x41a3: FG_BATT_INFO_IBATT (signed, 488.281 uA/LSB, neg=charging)
-+ *   0x1308: SMB2 USBIN_INT_RT_STS (bit 4 = USBIN_PLUGIN_RT_STS)
++ *   0x1310: SMB2 USBIN_INT_RT_STS (bit 4 = USBIN_PLUGIN_RT_STS)
 + *   0x1006: SMB2 BATTERY_CHARGER_STATUS_1 (bits 2:0: 0..4 charging, 5 full)
 + */
 +bool
@@ -73,7 +73,7 @@ diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.c
 +		int signedI = (rawI & 0x8000u) ? (int)rawI - 65536 : (int)rawI;
 +		ma = (int)(-((int64_t)signedI * 488281LL) / 1000000LL);
 +	}
-+	bool usbOk = sweet_spmi_lavender_read(0, 0x1308, &usbRt) == 0;
++	bool usbOk = sweet_spmi_lavender_read(0, 0x1310, &usbRt) == 0;
 +	bool chgOk = sweet_spmi_lavender_read(0, 0x1006, &chgSt) == 0;
 +	bool external = usbOk && ((usbRt & 0x10u) != 0);
 +	unsigned state = chgSt & 7u;
@@ -100,7 +100,7 @@ diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.c
  	if (fReal && pollTopaz()) {
  		return;
  	}
-@@ -334,7 +406,11 @@ SweetBattery::start(IOService *provider)
+@@ -334,7 +401,11 @@
  	(void)sweet_cpufreq_max();
  	int real = 1;   /* topaz: real gauge by default; sweetbattery=0 for the static fallback */
  	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));

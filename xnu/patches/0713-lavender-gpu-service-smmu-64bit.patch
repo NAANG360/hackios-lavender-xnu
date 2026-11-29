@@ -9,7 +9,7 @@ before exposing LavenderGPU to userland (sweetgl).
 diff --git a/bsd/dev/lavender_gpu.c b/bsd/dev/lavender_gpu.c
 --- a/bsd/dev/lavender_gpu.c
 +++ b/bsd/dev/lavender_gpu.c
-@@ -2688,10 +2688,24 @@ lavender_gpu_flush_phys(uint64_t pa, uint64_t len)
+@@ -2688,10 +2688,23 @@
  static void
  lav_service_start(int selftest)
  {

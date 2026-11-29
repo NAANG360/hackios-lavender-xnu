@@ -9,7 +9,7 @@ SMC handler in SweetPlatformExpert::start() to invoke PSCI SYSTEM_OFF
 diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
 --- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
 +++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
-@@ -9,6 +9,42 @@
+@@ -9,6 +9,46 @@
  #include <IOKit/IOPlatformExpert.h>
  #include <IOKit/IODeviceTreeSupport.h>
  #include <IOKit/IOLib.h>
@@ -53,10 +53,10 @@ diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPl
 +	}
 +}
 +#endif /* ARM64_BOARD_CONFIG_LAVENDER */
-
+ 
  class SweetPlatformExpert : public IODTPlatformExpert {
  	OSDeclareDefaultStructors(SweetPlatformExpert);
-@@ -31,6 +67,9 @@ SweetPlatformExpert::start(IOService *provider)
+@@ -31,6 +71,9 @@
  	if (!IODTPlatformExpert::start(provider)) {
  		return false;
  	}
