@@ -2688,10 +2688,23 @@ lavender_gpu_flush_phys(uint64_t pa, uint64_t len)
 static void
 lav_service_start(int selftest)
 {
+	static const uint32_t svc_addr_mode_regs[] = {
+		0x0bc1u, 0x0c81u, 0x0cc5u, 0x0d01u, 0x0e05u, 0x0e41u, 0x0e61u,
+		0x0e80u, 0x0ec1u, 0x0f01u,
+	};
+
 	if (ring_va == 0 || ring_pa == 0 || fence_pa == 0 || !gx_on) {
 		printf("LAVGPU: service: the CP is not running, not starting\n");
 		return;
 	}
+	if (smmu_va != 0) {
+		wr(smmu_va, 0x800, (1u << 31) | (0x7fffu << 16));
+	}
+	for (unsigned i = 0; i < sizeof(svc_addr_mode_regs) / sizeof(svc_addr_mode_regs[0]); i++) {
+		wr(gpu, svc_addr_mode_regs[i] * 4, 1);
+	}
+	printf("LAVGPU: service: SMR0 %08x, 64-bit addr_mode enabled\n",
+	    smmu_va != 0 ? rd(smmu_va, 0x800) : 0);
 	*(volatile uint32_t *)(rptr_va + 0xe00) = 0;
 	flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
 	lav_svc_ready = 1;
