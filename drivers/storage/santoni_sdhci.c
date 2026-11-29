@@ -4012,6 +4012,38 @@ santoni_emmc_read(uint64_t lba, uint32_t count, void *buf)
 	return error;
 }
 
+/*
+ * 0718: fast read-only helper fenced inside the "system" partition (uses the
+ * DMA bounce buffer so ADMA2 runs at ~16 MiB/s). Used by lavender_gpu.c to
+ * stage userland library updates at system +8 MiB (well past SANTONILOG1).
+ */
+int santoni_system_read(uint64_t off_sectors, uint32_t count, void *buf);
+
+int
+santoni_system_read(uint64_t off_sectors, uint32_t count, void *buf)
+{
+	char *bounce;
+	int error;
+
+	if (!se.ready || !se.log_ok || se.sys_nblocks == 0) {
+		return ENXIO;
+	}
+	if (count == 0 || count > BOUNCE_SIZE / SDHCI_BLOCK ||
+	    off_sectors > se.sys_nblocks ||
+	    (uint64_t)count > se.sys_nblocks - off_sectors) {
+		return EINVAL;
+	}
+	bounce = (char *)(se.dma + DMA_BOUNCE);
+	lck_mtx_lock(&santoni_sdhci_lock);
+	error = santoni_sdhci_read_blocks(se.sys_first_block + off_sectors,
+	    count, bounce);
+	if (!error) {
+		memcpy(buf, bounce, (size_t)count * SDHCI_BLOCK);
+	}
+	lck_mtx_unlock(&santoni_sdhci_lock);
+	return error;
+}
+
 static int
 santoni_sdhci_write_blocks(uint64_t lba, uint32_t count, const void *buf)
 {

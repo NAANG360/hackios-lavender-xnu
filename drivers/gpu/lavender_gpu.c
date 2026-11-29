@@ -44,6 +44,7 @@
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern int santoni_system_read(uint64_t off_sectors, uint32_t count, void *buf);
 
 #define GCC_PA          0x00100000u
 #define GCC_SIZE        0x80000u
@@ -2820,6 +2821,174 @@ lavender_gpu_flush_phys(uint64_t pa, uint64_t len)
 	}
 }
 
+/*
+ * 0718: apply a userland file update staged on the "system" partition at
+ * +8 MiB (sector offset 16384 = bs=4096 seek=2048, 4 MiB past SANTONILOG1).
+ * Header is 4096 bytes ("SWEETUPD1", version=1, size, IEEE CRC32, path),
+ * followed immediately by raw payload bytes. Verifies staged CRC32 before
+ * touching rootfs, skips writing if the target file already matches (size +
+ * CRC32), and retries on EROFS while mount_hfs remounts / read-write.
+ */
+#define LAV_UPD_SECT_OFF        16384ull        /* 8 MiB into "system" */
+#define LAV_UPD_HDR_SECTS       8u              /* 4096-byte header */
+#define LAV_UPD_CHUNK           65536u          /* 64 KiB = 128 sectors */
+#define LAV_UPD_MAX_SIZE        (32u << 20)
+
+struct lav_upd_hdr {
+	char     magic[12];
+	uint32_t version;
+	uint32_t size;
+	uint32_t crc32;
+	char     path[256];
+};
+
+static uint8_t lav_upd_buf[LAV_UPD_CHUNK];
+
+static uint32_t
+lav_crc32_update(uint32_t crc, const uint8_t *p, uint32_t len)
+{
+	uint32_t c = ~crc;
+	for (uint32_t i = 0; i < len; i++) {
+		c ^= p[i];
+		for (int b = 0; b < 8; b++) {
+			c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
+		}
+	}
+	return ~c;
+}
+
+static void
+lav_apply_staged_update(void)
+{
+	struct lav_upd_hdr hdr;
+	vnode_t vp = NULLVP;
+	vfs_context_t ctx = vfs_context_kernel();
+	uint32_t crc, cur_crc, cur_sz, rem, chunk, nsect;
+	uint64_t sect;
+	off_t foff;
+	int err, resid;
+
+	err = santoni_system_read(LAV_UPD_SECT_OFF, LAV_UPD_HDR_SECTS, lav_upd_buf);
+	if (err != 0) {
+		return;
+	}
+	memcpy(&hdr, lav_upd_buf, sizeof(hdr));
+	if (memcmp(hdr.magic, "SWEETUPD1", 10) != 0 || hdr.version != 1u) {
+		return;
+	}
+	hdr.path[sizeof(hdr.path) - 1] = '\0';
+	if (hdr.size == 0 || hdr.size > LAV_UPD_MAX_SIZE || hdr.path[0] != '/') {
+		printf("LAVUPD: invalid header (size=%u path=%.32s)\n", hdr.size, hdr.path);
+		return;
+	}
+	for (size_t i = 0; hdr.path[i] != '\0'; i++) {
+		if (hdr.path[i] == '.' && hdr.path[i + 1] == '.') {
+			printf("LAVUPD: refusing path with '..': %s\n", hdr.path);
+			return;
+		}
+	}
+
+	/* Pass 1: verify staged payload CRC32 on "system" before touching rootfs. */
+	crc = 0;
+	sect = LAV_UPD_SECT_OFF + LAV_UPD_HDR_SECTS;
+	rem = hdr.size;
+	while (rem > 0) {
+		chunk = rem > LAV_UPD_CHUNK ? LAV_UPD_CHUNK : rem;
+		nsect = (chunk + 511u) / 512u;
+		err = santoni_system_read(sect, nsect, lav_upd_buf);
+		if (err != 0) {
+			printf("LAVUPD: staged read failed at sect %llu: %d\n",
+			    (unsigned long long)sect, err);
+			return;
+		}
+		crc = lav_crc32_update(crc, lav_upd_buf, chunk);
+		sect += nsect;
+		rem -= chunk;
+	}
+	if (crc != hdr.crc32) {
+		printf("LAVUPD: staged CRC mismatch (got %08x want %08x), ignoring\n",
+		    crc, hdr.crc32);
+		return;
+	}
+
+	/* Pass 2: skip writing if the file on / already matches (size + CRC32). */
+	err = vnode_open(hdr.path, FREAD, 0, 0, &vp, ctx);
+	if (err == 0 && vp != NULLVP) {
+		cur_crc = 0;
+		cur_sz = 0;
+		foff = 0;
+		for (;;) {
+			resid = 0;
+			err = vn_rdwr(UIO_READ, vp, (caddr_t)lav_upd_buf,
+			    (int)LAV_UPD_CHUNK, foff, UIO_SYSSPACE,
+			    IO_NODELOCKED, vfs_context_ucred(ctx), &resid,
+			    vfs_context_proc(ctx));
+			if (err != 0) {
+				cur_sz = 0xffffffffu;
+				break;
+			}
+			uint32_t got = LAV_UPD_CHUNK - (uint32_t)resid;
+			if (got == 0) {
+				break;
+			}
+			cur_crc = lav_crc32_update(cur_crc, lav_upd_buf, got);
+			cur_sz += got;
+			foff += got;
+			if (cur_sz > hdr.size) {
+				break;
+			}
+		}
+		(void)vnode_close(vp, FREAD, ctx);
+		vp = NULLVP;
+		if (cur_sz == hdr.size && cur_crc == hdr.crc32) {
+			printf("LAVUPD: %s already up to date (%u bytes, crc %08x)\n",
+			    hdr.path, hdr.size, hdr.crc32);
+			return;
+		}
+	}
+
+	/* Pass 3: wait for / to remount RW (mount_hfs), then stream the update. */
+	err = vnode_open(hdr.path, O_CREAT | O_TRUNC | FREAD | FWRITE, 0755, 0, &vp, ctx);
+	for (int tries = 0; (err == EROFS || err == ENOENT) && tries < 40; tries++) {
+		lav_wait(250);
+		err = vnode_open(hdr.path, O_CREAT | O_TRUNC | FREAD | FWRITE, 0755, 0, &vp, ctx);
+	}
+	if (err != 0 || vp == NULLVP) {
+		printf("LAVUPD: open RW %s failed: %d\n", hdr.path, err);
+		return;
+	}
+	sect = LAV_UPD_SECT_OFF + LAV_UPD_HDR_SECTS;
+	rem = hdr.size;
+	foff = 0;
+	while (rem > 0) {
+		chunk = rem > LAV_UPD_CHUNK ? LAV_UPD_CHUNK : rem;
+		nsect = (chunk + 511u) / 512u;
+		err = santoni_system_read(sect, nsect, lav_upd_buf);
+		if (err != 0) {
+			printf("LAVUPD: read failed during copy: %d\n", err);
+			break;
+		}
+		resid = 0;
+		int ioflg = (rem <= chunk) ? (IO_NODELOCKED | IO_SYNC) : IO_NODELOCKED;
+		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)lav_upd_buf, (int)chunk,
+		    foff, UIO_SYSSPACE, ioflg, vfs_context_ucred(ctx), &resid,
+		    vfs_context_proc(ctx));
+		if (err != 0 || resid != 0) {
+			printf("LAVUPD: write %s at %lld failed: err=%d resid=%d\n",
+			    hdr.path, (long long)foff, err, resid);
+			break;
+		}
+		sect += nsect;
+		foff += chunk;
+		rem -= chunk;
+	}
+	(void)vnode_close(vp, FWRITE, ctx);
+	if (rem == 0) {
+		printf("LAVUPD: updated %s (%u bytes, crc %08x) OK\n",
+		    hdr.path, hdr.size, hdr.crc32);
+	}
+}
+
 static void
 lav_service_start(int selftest)
 {
@@ -2863,6 +3032,7 @@ lav_service_start(int selftest)
 	printf("LAVGPU: service: SMR0 %08x TRUST %08x VBIF %08x/%08x, 64-bit+UCHE ready\n",
 	    smmu_va != 0 ? rd(smmu_va, 0x800) : 0, rd(gpu, A5_RBBM_SECVID_TRUST),
 	    rd(gpu, 0x3049u * 4), rd(gpu, 0x302au * 4));
+	lav_apply_staged_update();
 	{
 		vnode_t vp = NULLVP;
 		vfs_context_t ctx = vfs_context_kernel();

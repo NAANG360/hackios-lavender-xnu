@@ -1,0 +1,326 @@
+From: port_ios lavender
+Subject: [PATCH 0718] lavender: system +8 MiB userland staging hook and LavenderGPU cache coherency
+
+1. bsd/dev/santoni_sdhci.c: export fast ADMA2-backed read-only
+   santoni_system_read() fenced inside the "system" partition.
+2. bsd/dev/lavender_gpu.c: add lav_apply_staged_update() at service start to
+   verify CRC32 and install any SWEETUPD1 payload staged at system +8 MiB
+   (sector 16384 = bs=4096 seek=2048, well past SANTONILOG1), skipping writes
+   when / already matches and retrying on EROFS while mount_hfs remounts RW.
+3. iokit/Kernel/arm/LavenderGPU.cpp: restrict direct importSurface() to
+   single-plane 32-bpp 64-byte-aligned surfaces (matching ios-topaz 0938) and
+   clean+invalidate cached imported BOs after synchronous GPU fence completion
+   so SweetFramebuffer's CPU scanout memcpy sees GPU-rendered frames.
+
+diff --git a/bsd/dev/lavender_gpu.c b/bsd/dev/lavender_gpu.c
+index 9c947be..4561f26 100644
+--- a/bsd/dev/lavender_gpu.c
++++ b/bsd/dev/lavender_gpu.c
+@@ -44,6 +44,7 @@
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern int santoni_system_read(uint64_t off_sectors, uint32_t count, void *buf);
+ 
+ #define GCC_PA          0x00100000u
+ #define GCC_SIZE        0x80000u
+@@ -2820,6 +2821,174 @@ lavender_gpu_flush_phys(uint64_t pa, uint64_t len)
+ 	}
+ }
+ 
++/*
++ * 0718: apply a userland file update staged on the "system" partition at
++ * +8 MiB (sector offset 16384 = bs=4096 seek=2048, 4 MiB past SANTONILOG1).
++ * Header is 4096 bytes ("SWEETUPD1", version=1, size, IEEE CRC32, path),
++ * followed immediately by raw payload bytes. Verifies staged CRC32 before
++ * touching rootfs, skips writing if the target file already matches (size +
++ * CRC32), and retries on EROFS while mount_hfs remounts / read-write.
++ */
++#define LAV_UPD_SECT_OFF        16384ull        /* 8 MiB into "system" */
++#define LAV_UPD_HDR_SECTS       8u              /* 4096-byte header */
++#define LAV_UPD_CHUNK           65536u          /* 64 KiB = 128 sectors */
++#define LAV_UPD_MAX_SIZE        (32u << 20)
++
++struct lav_upd_hdr {
++	char     magic[12];
++	uint32_t version;
++	uint32_t size;
++	uint32_t crc32;
++	char     path[256];
++};
++
++static uint8_t lav_upd_buf[LAV_UPD_CHUNK];
++
++static uint32_t
++lav_crc32_update(uint32_t crc, const uint8_t *p, uint32_t len)
++{
++	uint32_t c = ~crc;
++	for (uint32_t i = 0; i < len; i++) {
++		c ^= p[i];
++		for (int b = 0; b < 8; b++) {
++			c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
++		}
++	}
++	return ~c;
++}
++
++static void
++lav_apply_staged_update(void)
++{
++	struct lav_upd_hdr hdr;
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_kernel();
++	uint32_t crc, cur_crc, cur_sz, rem, chunk, nsect;
++	uint64_t sect;
++	off_t foff;
++	int err, resid;
++
++	err = santoni_system_read(LAV_UPD_SECT_OFF, LAV_UPD_HDR_SECTS, lav_upd_buf);
++	if (err != 0) {
++		return;
++	}
++	memcpy(&hdr, lav_upd_buf, sizeof(hdr));
++	if (memcmp(hdr.magic, "SWEETUPD1", 10) != 0 || hdr.version != 1u) {
++		return;
++	}
++	hdr.path[sizeof(hdr.path) - 1] = '\0';
++	if (hdr.size == 0 || hdr.size > LAV_UPD_MAX_SIZE || hdr.path[0] != '/') {
++		printf("LAVUPD: invalid header (size=%u path=%.32s)\n", hdr.size, hdr.path);
++		return;
++	}
++	for (size_t i = 0; hdr.path[i] != '\0'; i++) {
++		if (hdr.path[i] == '.' && hdr.path[i + 1] == '.') {
++			printf("LAVUPD: refusing path with '..': %s\n", hdr.path);
++			return;
++		}
++	}
++
++	/* Pass 1: verify staged payload CRC32 on "system" before touching rootfs. */
++	crc = 0;
++	sect = LAV_UPD_SECT_OFF + LAV_UPD_HDR_SECTS;
++	rem = hdr.size;
++	while (rem > 0) {
++		chunk = rem > LAV_UPD_CHUNK ? LAV_UPD_CHUNK : rem;
++		nsect = (chunk + 511u) / 512u;
++		err = santoni_system_read(sect, nsect, lav_upd_buf);
++		if (err != 0) {
++			printf("LAVUPD: staged read failed at sect %llu: %d\n",
++			    (unsigned long long)sect, err);
++			return;
++		}
++		crc = lav_crc32_update(crc, lav_upd_buf, chunk);
++		sect += nsect;
++		rem -= chunk;
++	}
++	if (crc != hdr.crc32) {
++		printf("LAVUPD: staged CRC mismatch (got %08x want %08x), ignoring\n",
++		    crc, hdr.crc32);
++		return;
++	}
++
++	/* Pass 2: skip writing if the file on / already matches (size + CRC32). */
++	err = vnode_open(hdr.path, FREAD, 0, 0, &vp, ctx);
++	if (err == 0 && vp != NULLVP) {
++		cur_crc = 0;
++		cur_sz = 0;
++		foff = 0;
++		for (;;) {
++			resid = 0;
++			err = vn_rdwr(UIO_READ, vp, (caddr_t)lav_upd_buf,
++			    (int)LAV_UPD_CHUNK, foff, UIO_SYSSPACE,
++			    IO_NODELOCKED, vfs_context_ucred(ctx), &resid,
++			    vfs_context_proc(ctx));
++			if (err != 0) {
++				cur_sz = 0xffffffffu;
++				break;
++			}
++			uint32_t got = LAV_UPD_CHUNK - (uint32_t)resid;
++			if (got == 0) {
++				break;
++			}
++			cur_crc = lav_crc32_update(cur_crc, lav_upd_buf, got);
++			cur_sz += got;
++			foff += got;
++			if (cur_sz > hdr.size) {
++				break;
++			}
++		}
++		(void)vnode_close(vp, FREAD, ctx);
++		vp = NULLVP;
++		if (cur_sz == hdr.size && cur_crc == hdr.crc32) {
++			printf("LAVUPD: %s already up to date (%u bytes, crc %08x)\n",
++			    hdr.path, hdr.size, hdr.crc32);
++			return;
++		}
++	}
++
++	/* Pass 3: wait for / to remount RW (mount_hfs), then stream the update. */
++	err = vnode_open(hdr.path, O_CREAT | O_TRUNC | FREAD | FWRITE, 0755, 0, &vp, ctx);
++	for (int tries = 0; (err == EROFS || err == ENOENT) && tries < 40; tries++) {
++		lav_wait(250);
++		err = vnode_open(hdr.path, O_CREAT | O_TRUNC | FREAD | FWRITE, 0755, 0, &vp, ctx);
++	}
++	if (err != 0 || vp == NULLVP) {
++		printf("LAVUPD: open RW %s failed: %d\n", hdr.path, err);
++		return;
++	}
++	sect = LAV_UPD_SECT_OFF + LAV_UPD_HDR_SECTS;
++	rem = hdr.size;
++	foff = 0;
++	while (rem > 0) {
++		chunk = rem > LAV_UPD_CHUNK ? LAV_UPD_CHUNK : rem;
++		nsect = (chunk + 511u) / 512u;
++		err = santoni_system_read(sect, nsect, lav_upd_buf);
++		if (err != 0) {
++			printf("LAVUPD: read failed during copy: %d\n", err);
++			break;
++		}
++		resid = 0;
++		int ioflg = (rem <= chunk) ? (IO_NODELOCKED | IO_SYNC) : IO_NODELOCKED;
++		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)lav_upd_buf, (int)chunk,
++		    foff, UIO_SYSSPACE, ioflg, vfs_context_ucred(ctx), &resid,
++		    vfs_context_proc(ctx));
++		if (err != 0 || resid != 0) {
++			printf("LAVUPD: write %s at %lld failed: err=%d resid=%d\n",
++			    hdr.path, (long long)foff, err, resid);
++			break;
++		}
++		sect += nsect;
++		foff += chunk;
++		rem -= chunk;
++	}
++	(void)vnode_close(vp, FWRITE, ctx);
++	if (rem == 0) {
++		printf("LAVUPD: updated %s (%u bytes, crc %08x) OK\n",
++		    hdr.path, hdr.size, hdr.crc32);
++	}
++}
++
+ static void
+ lav_service_start(int selftest)
+ {
+@@ -2863,6 +3032,7 @@ lav_service_start(int selftest)
+ 	printf("LAVGPU: service: SMR0 %08x TRUST %08x VBIF %08x/%08x, 64-bit+UCHE ready\n",
+ 	    smmu_va != 0 ? rd(smmu_va, 0x800) : 0, rd(gpu, A5_RBBM_SECVID_TRUST),
+ 	    rd(gpu, 0x3049u * 4), rd(gpu, 0x302au * 4));
++	lav_apply_staged_update();
+ 	{
+ 		vnode_t vp = NULLVP;
+ 		vfs_context_t ctx = vfs_context_kernel();
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index 6cad3a5..a1fa1e4 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -4012,6 +4012,38 @@ santoni_emmc_read(uint64_t lba, uint32_t count, void *buf)
+ 	return error;
+ }
+ 
++/*
++ * 0718: fast read-only helper fenced inside the "system" partition (uses the
++ * DMA bounce buffer so ADMA2 runs at ~16 MiB/s). Used by lavender_gpu.c to
++ * stage userland library updates at system +8 MiB (well past SANTONILOG1).
++ */
++int santoni_system_read(uint64_t off_sectors, uint32_t count, void *buf);
++
++int
++santoni_system_read(uint64_t off_sectors, uint32_t count, void *buf)
++{
++	char *bounce;
++	int error;
++
++	if (!se.ready || !se.log_ok || se.sys_nblocks == 0) {
++		return ENXIO;
++	}
++	if (count == 0 || count > BOUNCE_SIZE / SDHCI_BLOCK ||
++	    off_sectors > se.sys_nblocks ||
++	    (uint64_t)count > se.sys_nblocks - off_sectors) {
++		return EINVAL;
++	}
++	bounce = (char *)(se.dma + DMA_BOUNCE);
++	lck_mtx_lock(&santoni_sdhci_lock);
++	error = santoni_sdhci_read_blocks(se.sys_first_block + off_sectors,
++	    count, bounce);
++	if (!error) {
++		memcpy(buf, bounce, (size_t)count * SDHCI_BLOCK);
++	}
++	lck_mtx_unlock(&santoni_sdhci_lock);
++	return error;
++}
++
+ static int
+ santoni_sdhci_write_blocks(uint64_t lba, uint32_t count, const void *buf)
+ {
+diff --git a/iokit/Kernel/arm/LavenderGPU.cpp b/iokit/Kernel/arm/LavenderGPU.cpp
+index 30f338f..ebe58da 100644
+--- a/iokit/Kernel/arm/LavenderGPU.cpp
++++ b/iokit/Kernel/arm/LavenderGPU.cpp
+@@ -474,6 +474,15 @@ LavenderGPUUserClient::importSurface(uint32_t surfaceId, uint64_t * outHandle, u
+ 		}
+ 		return kIOReturnNotFound;
+ 	}
++	/*
++	 * 0718: only share single-plane 32-bpp surfaces with 64-byte aligned rows
++	 * directly with the GPU; text masks (e.g. LA08) and unaligned rows fall
++	 * back cleanly to eagl.c copy_surface().
++	 */
++	if (surf->bytesPerElement != 4 || surf->planeCount > 1 || (surf->bytesPerRow & 63) != 0) {
++		surf->release();
++		return kIOReturnUnsupported;
++	}
+ 	IOByteCount segLen = 0;
+ 	uint64_t pa = surf->memory->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+ 	uint64_t sz = surf->allocSize ? (uint64_t)surf->allocSize : (uint64_t)surf->memory->getLength();
+@@ -572,9 +581,12 @@ LavenderGPUUserClient::gemSubmit(IOExternalMethodArguments * args, uint64_t * ou
+ 		}
+ 		return kIOReturnBadArgument;
+ 	}
++	const uint32_t * handles = NULL;
++	uint32_t handleCount = 0;
+ 	if (nbos > 0 && nbos <= LAV_BUFFERS && size >= 8 + (size_t)nib * 16 + (size_t)nbos * 4) {
+-		const uint32_t * handles = (const uint32_t *)(buf + 8 + (size_t)nib * 16);
+-		for (uint32_t i = 0; i < nbos; i++) {
++		handles = (const uint32_t *)(buf + 8 + (size_t)nib * 16);
++		handleCount = nbos;
++		for (uint32_t i = 0; i < handleCount; i++) {
+ 			uint32_t h = handles[i];
+ 			uint64_t pa = 0;
+ 			uint64_t sz = 0;
+@@ -606,12 +618,35 @@ LavenderGPUUserClient::gemSubmit(IOExternalMethodArguments * args, uint64_t * ou
+ 		words[i * 4 + 2] = ib[i * 4 + 1];
+ 		words[i * 4 + 3] = ib[i * 4 + 2];
+ 	}
+-	if (ownedBuf != NULL) {
+-		IOFree(ownedBuf, size);
+-	}
+ 	struct lav_submit_out out;
+ 	bzero(&out, sizeof(out));
+ 	IOReturn ret = run(words, pktBytes, &out);
++	/*
++	 * 0718: run() waits for the GPU fence synchronously, so clean+invalidate
++	 * CPU caches for any cached imported SweetSurfaces right after completion
++	 * before SweetFramebuffer's CPU scanout memcpy reads the rendered frame.
++	 */
++	if (ret == kIOReturnSuccess && handles != NULL) {
++		for (uint32_t i = 0; i < handleCount; i++) {
++			uint32_t h = handles[i];
++			uint64_t pa = 0;
++			uint64_t sz = 0;
++			bool cached = false;
++			IOLockLock(gLavLock);
++			if (fBos != NULL && h >= 1 && h <= LAV_BUFFERS && fBos[h - 1].mem != NULL) {
++				pa = fBos[h - 1].addr;
++				sz = fBos[h - 1].size;
++				cached = fBos[h - 1].cached;
++			}
++			IOLockUnlock(gLavLock);
++			if (cached && pa != 0 && sz != 0) {
++				lavender_gpu_flush_phys(pa, sz);
++			}
++		}
++	}
++	if (ownedBuf != NULL) {
++		IOFree(ownedBuf, size);
++	}
+ 	if (ret == kIOReturnSuccess) {
+ 		*outSeq = out.fence;
+ 	}
