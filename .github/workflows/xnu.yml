@@ -65,11 +65,11 @@ on:
       sweetfb_hz:
         description: "Display refresh / vsync rate for sweetfb_hz=N (10, 30, or 60)"
         required: false
-        default: "30"
+        default: "60"
       lavgpudelay:
         description: "Seconds to wait before starting the Adreno 512 LAVGPU ladder (lavgpudelay=N; lower beats backboardd)"
         required: false
-        default: "5"
+        default: "3"
   push:
     branches: [main, integration/lavender-ios16-base]
     paths:
@@ -396,10 +396,10 @@ jobs:
           LAVGPU_STEP="${{ inputs.lavgpu_step }}"
           LAVGPU_STEP="${LAVGPU_STEP:-30}"
           LAVGPU_DELAY="${{ inputs.lavgpudelay }}"
-          LAVGPU_DELAY="${LAVGPU_DELAY:-5}"
+          LAVGPU_DELAY="${LAVGPU_DELAY:-3}"
           SWEETFB_HZ="${{ inputs.sweetfb_hz }}"
-          SWEETFB_HZ="${SWEETFB_HZ:-30}"
-          COMMON="emmcrw=1 rootrw=1 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 wdt=-1 wdt_test=no_user_checkin cpus=4 lavenderrpm=0 lavenderqup=0 lavgpu=$LAVGPU_STEP lavgpudelay=$LAVGPU_DELAY sweetfb_hz=$SWEETFB_HZ sweetouchi2c=1 sweetouchwait=0"
+          SWEETFB_HZ="${SWEETFB_HZ:-60}"
+          COMMON="emmcrw=1 rootrw=1 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 wdt=-1 wdt_test=no_user_checkin cpus=4 lavenderrpm=0 lavenderqup=0 lavgpu=$LAVGPU_STEP lavgpudelay=$LAVGPU_DELAY lavgpuclk=160 sweetfb_hz=$SWEETFB_HZ sweetouchi2c=1 sweetouchwait=0"
           FB_TEST="${{ inputs.fb_test_pattern || 'off' }}"
           FB_ARG=""
           FB_VERIFY="--reject sweetfbtest=1"
@@ -435,7 +435,7 @@ jobs:
               --require rd=emmcroot0 --require emmcrw=1 --require rootrw=1 \
               --require cs_enforcement_disable=1 \
               --require unentitled_ios_sim_launch=1 \
-              --require launchd_unsecure_cache=1 --require cpus=4 --require lavenderrpm=0 --require lavenderqup=0 --require "lavgpu=$LAVGPU_STEP" --require "lavgpudelay=$LAVGPU_DELAY" --require "sweetfb_hz=$SWEETFB_HZ" --require sweetouchi2c=1 $FB_VERIFY
+              --require launchd_unsecure_cache=1 --require cpus=4 --require lavenderrpm=0 --require lavenderqup=0 --require "lavgpu=$LAVGPU_STEP" --require "lavgpudelay=$LAVGPU_DELAY" --require lavgpuclk=160 --require "sweetfb_hz=$SWEETFB_HZ" --require sweetouchi2c=1 $FB_VERIFY
             python3 tools/payload_cmdline.py --image "dist/$output_name" --reject 'ignition_level='
             if [ "$NOCONSOLE" = 1 ]; then
               python3 tools/payload_cmdline.py --image "dist/$output_name" --require sweetfb_noconsole=1

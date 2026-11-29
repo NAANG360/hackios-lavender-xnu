@@ -134,12 +134,16 @@ lav_wait(unsigned ms)
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
-/* Announce, then give the log 2 s to leave the machine. */
+static int lav_fast;
+
+/* Announce, then give the log 2 s to leave the machine (skipped in service mode). */
 static void
 lav_announce(const char *what)
 {
 	printf("LAVGPU: about to %s\n", what);
-	lav_wait(2000);
+	if (!lav_fast) {
+		lav_wait(2000);
+	}
 }
 
 /* Poll a bit until it equals want; returns the last value. */
@@ -296,6 +300,78 @@ ldo_bhs_mode(void)
 	wr(gpucc, CC_LDO_PWRSWITCH_CTRL, ctl);
 }
 
+/*
+ * Raise GPU clock off 19.2 MHz XO (boot-arg lavgpuclk=160|266; 160 stays in
+ * CPR corner 1 minimum rail, 266 needs 0.645 V).
+ */
+#define PLL_MODE        0x00u
+#define PLL_L           0x04u
+#define PLL_ALPHA       0x08u
+#define PLL_ALPHA_U     0x0cu
+#define PLL_USER_CTL    0x10u
+#define PLL_USER_CTL_U  0x14u
+#define PLL_CONFIG_CTL  0x18u
+#define PLL_TEST_CTL    0x20u
+#define PLL_TEST_CTL_U  0x24u
+
+static void
+lav_gpu_clock(void)
+{
+	uint32_t mhz = 0, base, l, alpha, alpha_u, user, cfg, v;
+	int i;
+
+	if (!PE_parse_boot_argn("lavgpuclk", &mhz, sizeof(mhz)) || mhz == 0) {
+		return;
+	}
+	if (mhz == 160) {
+		base = CC_GPU_PLL1_MODE; l = 0x21; alpha = 0x55555600u; alpha_u = 0x55; user = 0x01200101u; cfg = 0x303;
+	} else if (mhz == 266) {
+		base = CC_GPU_PLL0_MODE; l = 0x1b; alpha = 0x55555600u; alpha_u = 0xb5; user = 0x01200001u; cfg = 0x103;
+	} else {
+		printf("LAVGPU: lavgpuclk=%u is not 160 or 266\n", mhz);
+		return;
+	}
+	printf("LAVGPU: clock: gfx3d rcg cfg %08x, PLL mode %08x -> %u MHz\n", rd(gpucc, CC_GFX3D_RCG_CFG),
+	    rd(gpucc, base + PLL_MODE), mhz);
+	wr(gpucc, base + PLL_MODE, 0);
+	wr(gpucc, base + PLL_L, l);
+	wr(gpucc, base + PLL_ALPHA, alpha);
+	wr(gpucc, base + PLL_ALPHA_U, alpha_u);
+	wr(gpucc, base + PLL_USER_CTL, user);
+	wr(gpucc, base + PLL_USER_CTL_U, 4);
+	wr(gpucc, base + PLL_CONFIG_CTL, 0x4001055bu);
+	wr(gpucc, base + PLL_TEST_CTL, 0);
+	wr(gpucc, base + PLL_TEST_CTL_U, 0);
+	wr(gpucc, base + PLL_MODE, 2);                 /* BYPASSNL */
+	lav_wait(1);
+	wr(gpucc, base + PLL_MODE, 6);                 /* RESET_N */
+	for (i = 0; i < 100; i++) {
+		v = rd(gpucc, base + PLL_MODE);
+		if (v & 0x80000000u) {
+			break;
+		}
+		lav_wait(1);
+	}
+	printf("LAVGPU: clock: PLL mode %08x after %d ms (%s)\n", rd(gpucc, base + PLL_MODE), i,
+	    (i < 100) ? "locked" : "NOT locked");
+	if (i >= 100) {
+		wr(gpucc, base + PLL_MODE, 0);
+		return;
+	}
+	wr(gpucc, base + PLL_MODE, 7);                 /* OUTCTRL */
+	lav_wait(1);
+	wr(gpucc, CC_GFX3D_RCG_CFG, cfg);
+	wr(gpucc, CC_GFX3D_RCG_CMD, rd(gpucc, CC_GFX3D_RCG_CMD) | 1u);
+	for (i = 0; i < 100; i++) {
+		if (!(rd(gpucc, CC_GFX3D_RCG_CMD) & 1u)) {
+			break;
+		}
+		lav_wait(1);
+	}
+	printf("LAVGPU: clock: gfx3d rcg cmd %08x cfg %08x (%s)\n", rd(gpucc, CC_GFX3D_RCG_CMD),
+	    rd(gpucc, CC_GFX3D_RCG_CFG), (i < 100) ? "switched" : "update TIMED OUT");
+}
+
 static void
 step4_gx(void)
 {
@@ -376,6 +452,7 @@ step4_gx(void)
 		printf("LAVGPU: %s clk %08x (%s)\n", i ? "rbbmtimer" : "gfx3d",
 		    v, (v & CBCR_OFF) ? "STILL OFF" : "on");
 	}
+	lav_gpu_clock();
 	lav_announce("step 4: READ the GPU block at 0x05000000");
 	dump_gpu();
 	gx_on = 1;
@@ -510,6 +587,10 @@ lav_read_file(const char *name, void *buf, uint32_t max, uint32_t *len)
 
 	snprintf(path, sizeof(path), "%s%s", GPU_FW_DIR, name);
 	err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
+	for (int tries = 0; err == ENOENT && tries < 40; tries++) {
+		lav_wait(500);
+		err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
+	}
 	if (err) {
 		printf("LAVGPU: open %s failed: %d\n", path, err);
 		return err;
@@ -741,7 +822,7 @@ step9_smmu_s1(void)
 		printf("LAVGPU: no page for the SMMU table\n");
 		return;
 	}
-	for (unsigned i = 0; i < 4; i++) {
+	for (unsigned i = 0; i < 8; i++) {
 		/* 1 GB block: VA = PA, AF, inner shareable, attr index 0, valid */
 		((volatile uint64_t *)pt)[i] = ((uint64_t)i << 30) | (1ull << 10) |
 		    (3ull << 8) | 1ull;
@@ -754,7 +835,7 @@ step9_smmu_s1(void)
 	wr(smmu_va, SMMU_CBA2R(SMMU_CB), 1u);                  /* VA64 */
 	wr(smmu_va, SMMU_CBAR(SMMU_CB), 1u << 16);             /* S1 translate, S2 bypass */
 	wr(cb, CB_TCR2, 0x1u);                                 /* 36-bit output */
-	wr(cb, CB_TCR, 25u | (1u << 8) | (1u << 10) | (3u << 12)); /* 39-bit VA, 4K, WB, inner */
+	wr(cb, CB_TCR, 25u | (2u << 16) | (1u << 8) | (1u << 10) | (3u << 12)); /* 39-bit VA, 40-bit IPS, 4K, WB, inner */
 	wr(cb, CB_MAIR0, 0xffu);
 	wr(cb, CB_TTBR0, (uint32_t)pa);
 	wr(cb, CB_TTBR0 + 4, (uint32_t)(pa >> 32));
@@ -798,7 +879,8 @@ step9_smmu_s1(void)
 #define A5_CP_PFP_ME_CNTL       (0x0832u * 4)
 #define A5_CP_PFP_INSTR_BASE    (0x0835u * 4)
 #define A5_CP_ME_INSTR_BASE     (0x0838u * 4)
-#define RING_BYTES              0x8000u
+#define RING_BYTES              0x20000u        /* 128 KiB ring for batched service streams */
+#define RING_BUFSZ              14u             /* CP_RB_CNTL.RB_BUFSZ = log2(RING_BYTES / 8) */
 #define UCODE_BYTES             0x5000u
 
 static uint64_t ring_pa, rptr_pa, fence_pa, ucode_pm4_pa, ucode_pfp_pa;
@@ -857,7 +939,7 @@ step10_ucode_ring(void)
 	wr(gpu, A5_CP_ME_INSTR_BASE, (uint32_t)pm4_pa);
 	wr(gpu, A5_CP_ME_INSTR_BASE + 4, (uint32_t)(pm4_pa >> 32));
 	/* ring: BUFSZ = log2(bytes/8) in bits 5:0, BLKSZ = log2(32/8) in bits 13:8 */
-	wr(gpu, A5_CP_RB_CNTL, 12u | (2u << 8));
+	wr(gpu, A5_CP_RB_CNTL, RING_BUFSZ | (2u << 8));
 	wr(gpu, A5_CP_RB_BASE, (uint32_t)ring_pa);
 	wr(gpu, A5_CP_RB_BASE + 4, (uint32_t)(ring_pa >> 32));
 	wr(gpu, A5_CP_RB_RPTR_ADDR, (uint32_t)rptr_pa);
@@ -924,22 +1006,67 @@ ring_pkt7(uint32_t opcode, uint32_t cnt)
 	    ((opcode & 0x7f) << 16) | (pm4_parity(opcode) << 23));
 }
 
+static void
+lav_wait_fast(unsigned i, unsigned slow_ms)
+{
+	if (i < 600) {
+		uint64_t deadline;
+
+		clock_interval_to_deadline(50, NSEC_PER_USEC, &deadline);
+		(void)assert_wait_deadline(&lav_chan, THREAD_UNINT, deadline);
+		thread_block(THREAD_CONTINUE_NULL);
+	} else {
+		lav_wait(slow_ms);
+	}
+}
+
+static int ring_wait_polls = 300;
+static uint32_t ring_flushed;
+static uint32_t ring_nsubmit;
+
+static void
+ring_flush_written(void)
+{
+	uint32_t from = (ring_flushed * 4u) & ~63u;
+	uint32_t to = (ring_wptr * 4u + 63u) & ~63u;
+
+	if (to > RING_BYTES) {
+		to = RING_BYTES;
+	}
+	if (ring_wptr >= ring_flushed) {
+		if (to > from) {
+			flush_dcache64((addr64_t)(ring_pa + from), to - from, TRUE);
+		}
+	} else {
+		if (RING_BYTES > from) {
+			flush_dcache64((addr64_t)(ring_pa + from), RING_BYTES - from, TRUE);
+		}
+		if (to > 0) {
+			flush_dcache64((addr64_t)ring_pa, to, TRUE);
+		}
+	}
+	ring_flushed = ring_wptr;
+}
+
 /* Publish the packets and wait for the CP read pointer to catch up. */
 static int
 ring_submit(const char *what)
 {
 	uint32_t rptr = 0;
 
-	flush_dcache64((addr64_t)ring_pa, RING_BYTES, TRUE);
+	ring_flush_written();
 	wr(gpu, A5_CP_RB_WPTR, ring_wptr);
-	for (int i = 0; i < 300; i++) {
+	ring_nsubmit++;
+	for (int i = 0; i < ring_wait_polls; i++) {
 		rptr = rd(gpu, A5_CP_RB_RPTR);
 		if (rptr == ring_wptr) {
-			printf("LAVGPU: %s consumed: RPTR %u WPTR %u after %d ms\n",
-			    what, rptr, ring_wptr, i * 10);
+			if (ring_nsubmit <= 32 || i >= 600) {
+				printf("LAVGPU: %s consumed: RPTR %u WPTR %u after %d polls\n",
+				    what, rptr, ring_wptr, i);
+			}
 			return 0;
 		}
-		lav_wait(10);
+		lav_wait_fast((unsigned)i, 10);
 	}
 	printf("LAVGPU: %s NOT consumed: RPTR %u WPTR %u, RBBM_STATUS %08x INT_0 "
 	    "%08x AHB_ERR %08x\n", what, rptr, ring_wptr, rd(gpu, A5_RBBM_STATUS),
@@ -969,7 +1096,7 @@ step11_cp_start(void)
 	wr(gpu, A5_CP_ROQ_THRESH_1, 0x40201b16);
 	wr(gpu, A5_CP_CHICKEN_DBG, 0x02000000);
 	wr(gpu, A5_RBBM_INT_0_MASK, 0);
-	wr(gpu, A5_CP_RB_CNTL, 12u | (2u << 8) | RB_NO_UPDATE);
+	wr(gpu, A5_CP_RB_CNTL, RING_BUFSZ | (2u << 8) | RB_NO_UPDATE);
 	printf("LAVGPU: RB_CNTL %08x CP_ADDR_MODE %08x\n", rd(gpu, A5_CP_RB_CNTL),
 	    rd(gpu, A5_CP_ADDR_MODE_CNTL));
 
@@ -1058,6 +1185,7 @@ static int
 cp_bringup(void)
 {
 	ring_wptr = 0;
+	ring_flushed = 0;
 	wr(gpu, A5_CP_PFP_INSTR_BASE, (uint32_t)ucode_pfp_pa);
 	wr(gpu, A5_CP_PFP_INSTR_BASE + 4, (uint32_t)(ucode_pfp_pa >> 32));
 	wr(gpu, A5_CP_ME_INSTR_BASE, (uint32_t)ucode_pm4_pa);
@@ -1066,7 +1194,7 @@ cp_bringup(void)
 	wr(gpu, A5_CP_RB_BASE + 4, (uint32_t)(ring_pa >> 32));
 	wr(gpu, A5_CP_RB_RPTR_ADDR, (uint32_t)rptr_pa);
 	wr(gpu, A5_CP_RB_RPTR_ADDR + 4, (uint32_t)(rptr_pa >> 32));
-	wr(gpu, A5_CP_RB_CNTL, 12u | (2u << 8) | RB_NO_UPDATE);
+	wr(gpu, A5_CP_RB_CNTL, RING_BUFSZ | (2u << 8) | RB_NO_UPDATE);
 	wr(gpu, A5_SECVID_TSB_CNTL, 0);
 	wr(gpu, A5_SECVID_TSB_BASE_LO, 0);
 	wr(gpu, A5_SECVID_TSB_BASE_LO + 4, 0);
@@ -2635,11 +2763,12 @@ lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
 	uint32_t seq;
 
 	*status = 0;
-	if (!lav_svc_ready || count == 0 || count > 4096) {
+	if (!lav_svc_ready || count == 0 || count > 16384) {
 		*status = EINVAL;
 		return 0;
 	}
 	seq = ++lav_svc_seq;
+	ring_wait_polls = 1500;                         /* ~9 s for heavy QuartzCore draws */
 	for (uint32_t i = 0; i < count; i++) {
 		ring_put(dw[i]);
 	}
@@ -2662,12 +2791,18 @@ lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
 		*status = EIO;
 		return 0;
 	}
-	for (int i = 0; i < 2000; i++) {
+	for (int i = 0; i < 10000; i++) {
 		flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
 		if (*f == seq) {
 			return seq;
 		}
-		lav_wait(1);
+		lav_wait_fast((unsigned)i, 1);
+	}
+	if (smmu_va != 0) {
+		vm_offset_t cbf = smmu_va + 0x8000u;    /* CB base +0x4000 + CB4 (4 * 0x1000) */
+		printf("LAVGPU: SMMU fault: GFSR %08x CB4 FSR %08x FAR %08x%08x FSYNR0 %08x SCTLR %08x\n",
+		    rd(smmu_va, 0x48), rd(cbf, 0x58), rd(cbf, 0x64), rd(cbf, 0x60),
+		    rd(cbf, 0x68), rd(cbf, 0x00));
 	}
 	printf("LAVGPU: service stream %u: the fence was not written (%08x)\n", seq, *f);
 	*status = ETIMEDOUT;
@@ -2690,21 +2825,53 @@ lav_service_start(int selftest)
 {
 	static const uint32_t svc_addr_mode_regs[] = {
 		0x0bc1u, 0x0c81u, 0x0cc5u, 0x0d01u, 0x0e05u, 0x0e41u, 0x0e61u,
-		0x0e80u, 0x0ec1u, 0x0f01u,
+		0x0e80u, 0x0ec1u, 0x0f01u, 0xf810u,
 	};
 
 	if (ring_va == 0 || ring_pa == 0 || fence_pa == 0 || !gx_on) {
 		printf("LAVGPU: service: the CP is not running, not starting\n");
 		return;
 	}
+	/* Ensure SECVID_TRUST_CNTL is 0 before exposing the service to userland. */
+	if (rd(gpu, A5_RBBM_SECVID_TRUST) != 0) {
+		ring_pkt7(CP_SET_SECURE_MODE, 1);
+		ring_put(0);
+		ring_pkt7(CP_WAIT_FOR_IDLE, 0);
+		(void)ring_submit("svc-unsecure");
+	}
 	if (smmu_va != 0) {
 		wr(smmu_va, 0x800, (1u << 31) | (0x7fffu << 16));
 	}
+	/* VBIF QoS arbitration & write-request gating (kgsl a540_vbif) */
+	wr(gpu, 0x3049u * 4, 3);                        /* VBIF_ROUND_ROBIN_QOS_ARB */
+	wr(gpu, 0x302au * 4, 9);                        /* VBIF_GATE_OFF_WRREQ_EN */
+	/* 64-bit address mode across all A512 blocks */
 	for (unsigned i = 0; i < sizeof(svc_addr_mode_regs) / sizeof(svc_addr_mode_regs[0]); i++) {
 		wr(gpu, svc_addr_mode_regs[i] * 4, 1);
 	}
-	printf("LAVGPU: service: SMR0 %08x, 64-bit addr_mode enabled\n",
-	    smmu_va != 0 ? rd(smmu_va, 0x800) : 0);
+	/* UCHE trap/write-thru/GMEM range (512 KiB at 0x100000) */
+	wr(gpu, 0x0e96u * 4, 2);                        /* UCHE_CACHE_WAYS */
+	wr(gpu, 0x0e89u * 4, 0xffff0000u);              /* UCHE_TRAP_BASE */
+	wr(gpu, 0x0e89u * 4 + 4, 0x0001ffffu);
+	wr(gpu, 0x0e87u * 4, 0xffff0000u);              /* UCHE_WRITE_THRU_BASE */
+	wr(gpu, 0x0e87u * 4 + 4, 0x0001ffffu);
+	wr(gpu, 0x0e8bu * 4, 0x00100000u);              /* UCHE_GMEM_RANGE_MIN */
+	wr(gpu, 0x0e8bu * 4 + 4, 0);
+	wr(gpu, 0x0e8du * 4, 0x00100000u + 0x80000u - 1); /* UCHE_GMEM_RANGE_MAX */
+	wr(gpu, 0x0e8du * 4 + 4, 0);
+	wr(gpu, 0x0e81u * 4, 1u << 29);                 /* UCHE_MODE_CNTL */
+	printf("LAVGPU: service: SMR0 %08x TRUST %08x VBIF %08x/%08x, 64-bit+UCHE ready\n",
+	    smmu_va != 0 ? rd(smmu_va, 0x800) : 0, rd(gpu, A5_RBBM_SECVID_TRUST),
+	    rd(gpu, 0x3049u * 4), rd(gpu, 0x302au * 4));
+	{
+		vnode_t vp = NULLVP;
+		vfs_context_t ctx = vfs_context_kernel();
+		int sgerr = vnode_open("/usr/lib/sweetgl.dylib", FREAD, 0, 0, &vp, ctx);
+		if (sgerr == 0 && vp != NULLVP) {
+			(void)vnode_close(vp, FREAD, ctx);
+		}
+		printf("LAVGPU: probe /usr/lib/sweetgl.dylib err=%d\n", sgerr);
+	}
 	*(volatile uint32_t *)(rptr_va + 0xe00) = 0;
 	flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
 	lav_svc_ready = 1;
@@ -2730,8 +2897,11 @@ lavender_gpu_thread(__unused void *arg, __unused wait_result_t wr_)
 	if (delay_s > 300) {
 		delay_s = 300;
 	}
-	printf("LAVGPU: ladder up to step %u in %u s\n", step, delay_s);
-	lav_wait(delay_s * 1000);
+	lav_fast = (step >= 30);
+	printf("LAVGPU: ladder up to step %u in %u s (fast=%d)\n", step, delay_s, lav_fast);
+	if (delay_s > 0) {
+		lav_wait(delay_s * 1000);
+	}
 
 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
 	gpucc = ml_io_map(GPUCC_PA, GPUCC_SIZE);
@@ -2777,7 +2947,7 @@ lavender_gpu_thread(__unused void *arg, __unused wait_result_t wr_)
 	if (step >= 11) {
 		step11_cp_start();
 	}
-	if (step >= 12) {
+	if (step >= 12 && step < 30) {
 		step12_fence_reset();
 	}
 	if (step >= 13 && step < 30) {
