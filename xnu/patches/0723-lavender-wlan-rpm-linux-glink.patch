@@ -1,0 +1,358 @@
+From: port_ios lavender
+Subject: [PATCH 0723] lavender: Linux-exact RPM GLINK (Device-nGnRE, ICENABLER6, CMD_OPEN ACK, serial votes)
+
+Fixes the SoC hard reset at 113.3s inside wlan_rails_on() observed in Run #539:
+1. Maps RPM MSGRAM (0x00778000, 28 KiB) with ml_io_map() (Device-nGnRE) instead
+   of ml_io_map_wcomb(), matching Linux qcom_glink_rpm.c devm_ioremap() and
+   preventing speculative Normal-NC bursts on Kryo 260 into AOSS SRAM.
+2. Masks GIC SPI 168 (ID 200) via GICD_ICENABLER6 before configuring
+   GICD_ICFGR12 to edge-triggered and clears stale pending edges via
+   GICD_ICPENDR6, preventing unhandled XNU IRQs while keeping ISPENDR6 polling.
+3. Implements the complete Linux qcom_glink_rpm.c + qcom_glink_native.c init:
+   reset tx.head=0 / rx.tail=0, CMD_VERSION(1,0) handshake, CMD_OPEN("rpm_requests"),
+   handling remote CMD_OPEN (variable-length name + CMD_OPEN_ACK) inside
+   rpm_poll(), and sending each WCN3990 vote serially with per-vote ACK waits.
+4. Adds 1.2-1.5s console-flush pauses before each RPM kick and a sweetwlan_rpm
+   boot-arg switch (default 1; 0 skips RPM voting for fallback F2 testing).
+
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index 5af8b98..efc29d3 100644
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -3079,8 +3079,10 @@ wlan_glink_start(struct smem_part_hdr *part)
+ #define RPM_KEY_PCCB      0x62636370u   /* "pccb" pin-ctrl clk buffer */
+ #define GICD_PA           0x17a00000u
+ #define GICD_SIZE         0x10000u
++#define GICD_ICENABLER6   0x198u        /* disable SPI 168 from trapping sleh_irq */
+ #define GICD_ISPENDR6     0x218u        /* GIC IDs 192..223 */
+ #define GICD_ICPENDR6     0x298u
++#define GICD_ICFGR12      0xc30u        /* IDs 192..207, 2 bits each */
+ #define RPM_GIC_BIT       0x100u        /* SPI 168 -> ID 200 -> bit 8 */
+ #define RPM_KEY_SWEN      0x6e657773u   /* "swen" */
+ #define RPM_KEY_PCEN      0x6e656370u   /* "pcen" */
+@@ -3092,7 +3094,8 @@ wlan_glink_start(struct smem_part_hdr *part)
+ static vm_offset_t rpm_va;
+ static uint32_t rpm_tx_off, rpm_tx_len, rpm_rx_off, rpm_rx_len;
+ static uint32_t rpm_msg_id;
+-static boolean_t rpm_open, rpm_ver;
++static uint32_t rpm_ack_cnt;
++static boolean_t rpm_open, rpm_ver, rpm_remote_open;
+ static boolean_t rpm_rails_done;
+ static boolean_t rpm_kick = TRUE;
+ 
+@@ -3284,26 +3287,50 @@ rpm_poll(void)
+ 				break;
+ 			}
+ 			c = MIN(chunk, (uint32_t)sizeof(buf));
++			memset(buf, 0, sizeof(buf));
+ 			rpm_rx_peek(buf, 16, c);
+-			printf("SWEET RPM: ack %u bytes (left %u): %02x %02x "
+-			    "%02x %02x\n", chunk, left, buf[0], buf[1],
+-			    buf[2], buf[3]);
++			rpm_ack_cnt++;
++			printf("SWEET RPM: ack #%u (%u B left %u): %02x%02x%02x%02x "
++			    "%02x%02x%02x%02x %02x%02x%02x%02x\n", rpm_ack_cnt,
++			    chunk, left, buf[0], buf[1], buf[2], buf[3],
++			    buf[4], buf[5], buf[6], buf[7],
++			    buf[8], buf[9], buf[10], buf[11]);
+ 			rpm_rx_advance(n);
+ 			continue;
+ 		}
+ 		switch (cmd) {
+ 		case 0:         /* VERSION from the RPM */
+-			rpm_cmd(1, (uint16_t)p1, p2);   /* VERSION_ACK */
++			rpm_cmd(1, (uint16_t)p1, 0);    /* VERSION_ACK (intentless, features=0) */
+ 			rpm_ver = TRUE;
+-			printf("SWEET RPM: version %u features %x\n", p1, p2);
++			printf("SWEET RPM: rx VERSION %u features %x -> ACKed\n",
++			    p1, p2);
+ 			break;
+ 		case 1:         /* VERSION_ACK */
+ 			rpm_ver = TRUE;
++			printf("SWEET RPM: rx VERSION_ACK %u features %x\n",
++			    p1, p2);
+ 			break;
++		case 2: {       /* CMD_OPEN from the RPM: variable-length name! */
++			char cname[32];
++			uint32_t nlen = p2;
++			uint32_t n = (8u + nlen + 7u) & ~7u;
++			uint32_t clen = MIN(nlen, (uint32_t)sizeof(cname) - 1u);
++
++			if (nlen > 64u || rpm_rx_avail() < n) {
++				return;
++			}
++			memset(cname, 0, sizeof(cname));
++			rpm_rx_peek((uint8_t *)cname, 8, clen);
++			rpm_rx_advance(n);
++			rpm_remote_open = TRUE;
++			printf("SWEET RPM: rx OPEN rcid %u \"%s\" -> OPEN_ACK\n",
++			    p1, cname);
++			rpm_cmd(4, (uint16_t)p1, 0);    /* CMD_OPEN_ACK */
++			continue;
++		}
+ 		case 4:         /* OPEN_ACK */
+ 			rpm_open = TRUE;
+-			printf("SWEET RPM: channel " RPM_CHAN
+-			    " open (rcid %x lcid %x)\n", p1, p2);
++			printf("SWEET RPM: rx OPEN_ACK lcid %u (p2 %x)\n", p1, p2);
+ 			break;
+ 		case 5: {       /* INTENT (not expected on this edge) */
+ 			uint32_t n = (8 + 8 * p2 + 7) & ~7u;
+@@ -3381,32 +3408,63 @@ rpm_request(uint32_t rsc_id, uint32_t set, const uint32_t *keys,
+ 	return rpm_request_ex(RPM_RSC_LDOA, rsc_id, set, keys, vals, n);
+ }
+ 
++/* Poll GIC SPI 168 (ID 200) for RPM GLINK RX messages up to max_ms. */
++static void
++rpm_wait_rx(vm_offset_t gicd, uint32_t max_ms, const volatile boolean_t *done_b,
++    uint32_t want_acks)
++{
++	for (uint32_t i = 0; i < max_ms; i++) {
++		uint32_t pend = *(volatile uint32_t *)(gicd + GICD_ISPENDR6);
++
++		if ((pend & RPM_GIC_BIT) != 0) {
++			*(volatile uint32_t *)(gicd + GICD_ICPENDR6) =
++			    RPM_GIC_BIT;
++			wlan_mb();
++			rpm_poll();
++		} else if ((i % 25u) == 24u && rpm_rx_avail() >= 8u) {
++			rpm_poll();
++		}
++		if (done_b != NULL && *done_b) {
++			break;
++		}
++		if (want_acks != 0 && rpm_ack_cnt >= want_acks) {
++			break;
++		}
++		wlan_wait(1);
++	}
++}
++
+ static void
+ wlan_rails_on(void)
+ {
+-	uint32_t magic, count, i;
++	uint32_t magic, count, i, rpm_en = 1;
+ 	vm_offset_t gicd;
+ 
+ 	if (rpm_rails_done) {
+ 		return;
+ 	}
+ 	rpm_rails_done = TRUE;
++	(void)PE_parse_boot_argn("sweetwlan_rpm", &rpm_en, sizeof(rpm_en));
++	if (rpm_en == 0) {
++		printf("SWEET RPM: skipped (sweetwlan_rpm=0)\n");
++		return;
++	}
++	/* Let AOSS/RPM settle after AUTH_COMPLETE and flush console before touching MSGRAM. */
++	wlan_wait(3000);
+ 	/*
+-	 * 0761: the RPM/AOSS needs a moment after AUTH_COMPLETE before the
+-	 * APCS kick is safe. 0758 kicked ~0.9 s after auth and survived;
+-	 * 0760 kicked 15 ms after auth and the SoC died right after the
+-	 * VERSION write. Wait 3 s before touching the msgram or the APCS
+-	 * register.
++	 * 0723: Map RPM MSGRAM (0x778000, 28 KiB) as Device-nGnRE (ml_io_map),
++	 * matching Linux qcom_glink_rpm.c devm_ioremap(). All accesses use
++	 * strict 32-bit rpm_rd32()/rpm_wr32(), avoiding speculative Kryo 260
++	 * Normal-NC bursts that caused AOSS SErrors under ml_io_map_wcomb().
+ 	 */
+-	wlan_wait(3000);
+-	rpm_va = ml_io_map_wcomb(RPM_MSGRAM_PA, RPM_MSGRAM_SIZE);
++	rpm_va = ml_io_map(RPM_MSGRAM_PA, RPM_MSGRAM_SIZE);
+ 	if (rpm_va == 0) {
+ 		printf("SWEET RPM: msgram map failed\n");
+ 		return;
+ 	}
+ 	magic = rpm_rd32(RPM_TOC_OFF);
+ 	count = rpm_rd32(RPM_TOC_OFF + 4);
+-	printf("SWEET RPM: toc magic %x count %u\n", magic, count);
++	printf("SWEET RPM: Device-nGnRE toc magic %x count %u\n", magic, count);
+ 	if (magic != RPM_TOC_MAGIC || count > 20) {
+ 		printf("SWEET RPM: bad TOC\n");
+ 		return;
+@@ -3427,102 +3485,118 @@ wlan_rails_on(void)
+ 			rpm_rx_len = sz;
+ 		}
+ 	}
+-	printf("SWEET RPM: tx %x+%x rx %x+%x\n", rpm_tx_off, rpm_tx_len,
+-	    rpm_rx_off, rpm_rx_len);
++	printf("SWEET RPM: tx %x+%x rx %x+%x raw tx %x/%x rx %x/%x\n",
++	    rpm_tx_off, rpm_tx_len, rpm_rx_off, rpm_rx_len,
++	    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4),
++	    rpm_rd32(rpm_rx_off), rpm_rd32(rpm_rx_off + 4));
+ 	if (rpm_tx_len == 0 || rpm_rx_len == 0) {
+ 		printf("SWEET RPM: FIFOs not found\n");
+ 		return;
+ 	}
+-	/*
+-	 * 0765: the real GLINK handshake, gated by the RPM interrupt. 0762
+-	 * proved the kick and post-kick writes are safe; 0764 showed the RPM
+-	 * consumed our VERSION (tx read == head == 8) but died when we
+-	 * blindly VERSION_ACKed a version it may not have negotiated. Read
+-	 * R2AP only when the GIC has the RPM edge (SPI 168) pending: the RPM
+-	 * just wrote something, so the AOSS SRAM is awake. rpm_poll() then
+-	 * answers the RPM VERSION with the matching ACK, and OPEN_ACK is
+-	 * waited for the same way.
+-	 */
+ 	gicd = ml_io_map(GICD_PA, GICD_SIZE);
+ 	if (gicd == 0) {
+ 		printf("SWEET RPM: GICD map failed\n");
+ 		return;
+ 	}
++	/*
++	 * 0723: Mask SPI 168 (ID 200) via GICD_ICENABLER6 BEFORE reconfiguring
++	 * GICD_ICFGR12 to edge-triggered, and clear any stale pending latch.
++	 * Keeping SPI 168 disabled prevents an unhandled XNU IRQ while still
++	 * latching every RPM edge in GICD_ISPENDR6 for our poll loop.
++	 */
+ 	{
+-		uint32_t g = *(volatile uint32_t *)(gicd + 0x098);
+-		uint32_t c = *(volatile uint32_t *)(gicd + 0xc30);
++		uint32_t c;
+ 
+-		*(volatile uint32_t *)(gicd + 0x098) = g | RPM_GIC_BIT;
+-		*(volatile uint32_t *)(gicd + 0xc30) =
++		*(volatile uint32_t *)(gicd + GICD_ICENABLER6) = RPM_GIC_BIT;
++		wlan_mb();
++		c = *(volatile uint32_t *)(gicd + GICD_ICFGR12);
++		*(volatile uint32_t *)(gicd + GICD_ICFGR12) =
+ 		    (c & ~0x30000u) | 0x20000u;
++		*(volatile uint32_t *)(gicd + GICD_ICPENDR6) = RPM_GIC_BIT;
+ 		wlan_mb();
+-		printf("SWEET RPM: gic grp %x cfg %x -> %x %x\n",
+-		    g, c, *(volatile uint32_t *)(gicd + 0x098),
+-		    *(volatile uint32_t *)(gicd + 0xc30));
++		printf("SWEET RPM: gic icfgr12 %x -> %x pend %x\n", c,
++		    *(volatile uint32_t *)(gicd + GICD_ICFGR12),
++		    *(volatile uint32_t *)(gicd + GICD_ISPENDR6));
+ 	}
++	/* Flush the diagnostic lines to eMMC before the first RPM write/kick. */
++	wlan_wait(1500);
++
+ 	/*
+-	 * 0769: ICFGR holds 16 interrupts per register, so ID 200 uses
+-	 * ICFGR12 (0xC30), not ICFGR6. The earlier builds left the
+-	 * SPI level-triggered and a pulsed RPM kick could be missed.
+-	 * The RPM negotiated GLINK with ABL before booting iOS, so
+-	 * its core is already OPENED and glink_core_rx_cmd_version()
+-	 * returns early on our VERSION without replying (0765-0767: the
+-	 * message is consumed, tx read == head, but no interrupt). Skip
+-	 * the version exchange and open the channel directly, as the
+-	 * Linux rpm-smd client does. The SPI is already Group1NS/edge,
+-	 * so the RPM OPEN_ACK interrupt latches in GICD_ISPENDR.
+-	 */
+-	/*
+-	 * 0770: do not send CH_OPEN. 0769 died right after the OPEN kick:
+-	 * the RPM answers that one and something in its handling (likely
+-	 * the duplicate remote open left by ABL) resets the SoC. If ABL
+-	 * left rpm_requests open with lcid 1, TX_DATA on lcid 1 is still
+-	 * routed to the rpm-smd server, so send the rail and clock
+-	 * requests directly. If the channel is closed at the RPM the
+-	 * requests are dropped harmlessly.
+-	 */
+-	/*
+-	 * 0772: clock only. 0770 died right after the ldoa5 request and 0771
+-	 * right after the ldoa9 one, so it is the first rpm_request (whose
+-	 * rpm-smd server sends an ACK back) that kills the SoC, not one rail
+-	 * in particular. l5 (CX) and l9 (XO) are shared with the AP and are
+-	 * already on; the chip still needs its 48 MHz reference. Vote only
+-	 * the CXO clock buffer (clka, id 4, pccb=1) and watch the TFTP.
+-	 */
+-	/*
+-	 * 0722: Send real 28-byte RPM-SMD v0 ("req\0") votes with 32-bit MSGRAM
+-	 * writes for the WCN3990-dedicated clock and rails (leaving shared AP
+-	 * rails ldoa5/ldoa9 untouched), polling GIC SPI 168 for RPM ACKs.
++	 * Exact Linux qcom_glink_rpm.c probe sequence:
++	 *   1. Reset tx.head = 0 and rx.tail = 0 (lines 342-343).
++	 *   2. Send CMD_VERSION(v1, features=0) and wait for VERSION/ACK.
++	 *   3. Send CMD_OPEN(lcid=1, "rpm_requests") and wait for OPEN_ACK
++	 *      (while ACKing RPM's own CMD_OPEN in rpm_poll).
++	 *   4. Send each WCN3990 RPM-SMD v0 ("req\0") vote serially with ACK.
+ 	 */
++	rpm_wr32(rpm_tx_off + 4, 0);
++	rpm_wr32(rpm_rx_off, 0);
++	printf("SWEET RPM: step1 VERSION(1,0)\n");
++	rpm_cmd(0, 1, 0);
++	rpm_wait_rx(gicd, 1000, &rpm_ver, 0);
++	printf("SWEET RPM: step1 done ver=%u tx %x/%x rx %x/%x\n", rpm_ver,
++	    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4),
++	    rpm_rd32(rpm_rx_off), rpm_rd32(rpm_rx_off + 4));
++	wlan_wait(1200);
++
++	{
++		uint8_t open[32];
++		uint32_t name_len = sizeof(RPM_CHAN);
++		uint32_t olen = (8u + name_len + 7u) & ~7u;
++
++		memset(open, 0, sizeof(open));
++		open[0] = 2;            /* CMD_OPEN */
++		open[2] = (uint8_t)RPM_LCID;
++		open[4] = (uint8_t)name_len;
++		memcpy(open + 8, RPM_CHAN, name_len);
++		printf("SWEET RPM: step2 OPEN %s (%u B)\n", RPM_CHAN, olen);
++		(void)rpm_tx(open, olen, NULL, 0);
++		rpm_wait_rx(gicd, 1000, &rpm_open, 0);
++		/* Give RPM a brief window to also send its remote OPEN if it hasn't yet. */
++		if (!rpm_remote_open) {
++			rpm_wait_rx(gicd, 100, &rpm_remote_open, 0);
++		}
++		printf("SWEET RPM: step2 done open=%u ropen=%u tx %x/%x rx %x/%x\n",
++		    rpm_open, rpm_remote_open,
++		    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4),
++		    rpm_rd32(rpm_rx_off), rpm_rd32(rpm_rx_off + 4));
++	}
++	wlan_wait(1200);
++
+ 	{
+ 		uint32_t kc[1] = { RPM_KEY_PCCB };
+ 		uint32_t vc[1] = { 1 };
+ 		uint32_t k2[3] = { RPM_KEY_PCEN, RPM_KEY_PCMD, RPM_KEY_UV };
+ 		uint32_t v6[3] = { 2, 2, 1304000 };
+ 		uint32_t v19[3] = { 2, 2, 3312000 };
++		uint32_t want;
++
++		printf("SWEET RPM: step3 clka4 active pccb=1\n");
++		want = rpm_ack_cnt + 1u;
++		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4, RPM_SET_ACTIVE,
++		    kc, vc, 1);
++		rpm_wait_rx(gicd, 250, NULL, want);
++
++		printf("SWEET RPM: step3 clka4 sleep pccb=1\n");
++		want = rpm_ack_cnt + 1u;
++		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4, RPM_SET_SLEEP,
++		    kc, vc, 1);
++		rpm_wait_rx(gicd, 250, NULL, want);
+ 
+-		printf("SWEET RPM: v0 clka4 pccb=1 + ldoa6 1.304V + ldoa19 3.312V\n");
+-		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4, RPM_SET_ACTIVE, kc, vc, 1);
+-		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4, RPM_SET_SLEEP, kc, vc, 1);
++		want = rpm_ack_cnt + 1u;
+ 		(void)rpm_request(6, RPM_SET_ACTIVE, k2, v6, 3);
+-		(void)rpm_request(19, RPM_SET_ACTIVE, k2, v19, 3);
+-	}
+-	for (i = 0; i < 200; i++) {
+-		uint32_t pend = *(volatile uint32_t *)(gicd + GICD_ISPENDR6);
++		rpm_wait_rx(gicd, 250, NULL, want);
+ 
+-		if ((pend & RPM_GIC_BIT) != 0) {
+-			*(volatile uint32_t *)(gicd + GICD_ICPENDR6) = RPM_GIC_BIT;
+-			wlan_mb();
+-			rpm_poll();
+-		}
+-		wlan_wait(1);
++		want = rpm_ack_cnt + 1u;
++		(void)rpm_request(19, RPM_SET_ACTIVE, k2, v19, 3);
++		rpm_wait_rx(gicd, 250, NULL, want);
+ 	}
+-	printf("SWEET RPM: votes tx %x %x rx %x %x\n",
++	printf("SWEET RPM: votes done acks=%u tx %x/%x rx %x/%x\n", rpm_ack_cnt,
+ 	    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4),
+ 	    rpm_rd32(rpm_rx_off), rpm_rd32(rpm_rx_off + 4));
+ 	printf("SWEET RPM: rails voted\n");
++	wlan_wait(1200);
+ }
+-
+ /* Called by the modem thread after AUTH_COMPLETE, only for sweetwlan>=2. */
+ void
+ lavender_wlan_after_modem(void)
