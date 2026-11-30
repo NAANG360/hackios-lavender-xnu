@@ -3690,7 +3690,7 @@ lavender_wlan_after_modem(void)
 			if (wlan_glink_start(part)) {
 				for (i2 = 0; i2 < 240000; i2++) {
 					wlan_glink_poll(i2);
-					if (wf.fw_ready || wf.state == WS_FAIL) {
+					if (wf.fw_ready || wf.state == WS_FAILED) {
 						break;
 					}
 					wlan_wait(1);

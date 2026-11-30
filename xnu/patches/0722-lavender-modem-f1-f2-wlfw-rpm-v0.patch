@@ -16,7 +16,7 @@ plus fixes three critical F2 bugs discovered during audit:
    strict 32-bit MSGRAM stores/loads, voting WCN3990-only clka4/ldoa6/ldoa19
    while keeping shared AP rails (ldoa5/ldoa9) untouched.
 4. Keeps the GLINK poll loop running after WLFW 0x45 arrival until wf.fw_ready
-   or WS_FAIL instead of exiting immediately on q_wlfw_seen.
+   or WS_FAILED instead of exiting immediately on q_wlfw_seen.
 
 diff --git a/bsd/dev/lavender_modem.c b/bsd/dev/lavender_modem.c
 index c1a50bd..9ef1574 100644
@@ -4324,7 +4324,7 @@ index 49a79aa..98b581e 100644
 +			if (wlan_glink_start(part)) {
 +				for (i2 = 0; i2 < 240000; i2++) {
 +					wlan_glink_poll(i2);
-+					if (wf.fw_ready || wf.state == WS_FAIL) {
++					if (wf.fw_ready || wf.state == WS_FAILED) {
 +						break;
 +					}
 +					wlan_wait(1);
