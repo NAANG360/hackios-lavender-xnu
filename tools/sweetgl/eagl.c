@@ -1576,7 +1576,7 @@ copy_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, size_t w
 	glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
 	glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
 	GLint ifmt = format == GL_RED ? GL_R8 : format == GL_RG ? GL_RG8 :
-	    type == GL_HALF_FLOAT ? GL_RGBA16F : (GLint)format;
+	    (type == GL_HALF_FLOAT || type == 0x8D61) ? GL_RGBA16F : (GLint)format;
 	glTexImage2D(target, 0, ifmt, (GLsizei)w, (GLsizei)h, 0, format, type, base);
 	GLenum e = glGetError();
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, row);
@@ -1686,6 +1686,20 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		step = "mesa layout";
 		img.res = screen->resource_from_handle(screen, &templ, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
 		surf_res_put(&key, img.res);
+	}
+	if (img.res == NULL && !multi) {
+		/*
+		 * Non-contiguous client-memory surfaces (in-app icons, wallpapers) and
+		 * 1/2-bpp text masks (LA08/A008/L008) whose pitch happens to be a
+		 * multiple of 64 are rejected by kernel importSurface(): upload them
+		 * via copy_surface() instead of leaving an unbound texture (solid box).
+		 */
+		if (format == 0) {
+			upload_format(fourcc, IOSurfaceGetBytesPerElement(s), &format, &type);
+		}
+		if (format != 0 && copy_surface(s, target, format, type, w, h, pitch, why)) {
+			return true;
+		}
 	}
 	if (img.res == NULL) {
 		if (logged++ < 50) {
