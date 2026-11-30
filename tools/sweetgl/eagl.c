@@ -1595,6 +1595,7 @@ copy_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, size_t w
 	glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
 	GLint ifmt = format == GL_RED ? GL_R8 : format == GL_RG ? GL_RG8 :
 	    (type == GL_HALF_FLOAT || type == 0x8D61) ? GL_RGBA16F : (GLint)format;
+	while (glGetError() != GL_NO_ERROR) {}
 	glTexImage2D(target, 0, ifmt, (GLsizei)w, (GLsizei)h, 0, format, type, base);
 	GLenum e = glGetError();
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, row);
@@ -1727,6 +1728,7 @@ bind_surface(IOSurfaceRef s, GLenum target, GLenum format, GLenum type, uint32_t
 		return false;
 	}
 	copy_forget(unit_held[active_unit()]);
+	while (glGetError() != GL_NO_ERROR) {}
 	_mesa_EGLImageTargetTexture2DOES(target, (GLeglImageOES)&img);
 	GLenum e = glGetError();
 	tex_size_bound(target, 0, (GLsizei)w, (GLsizei)h);
