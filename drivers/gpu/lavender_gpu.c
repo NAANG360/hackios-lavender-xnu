@@ -2757,19 +2757,113 @@ lavender_gpu_service_ready(void)
 	return lav_svc_ready;
 }
 
-uint32_t
-lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
+#define RING_WORDS              (RING_BYTES / 4u)
+
+static uint32_t
+lav_fence_read(void)
 {
 	volatile uint32_t *f = (volatile uint32_t *)(rptr_va + 0xe00);
-	uint32_t seq;
+
+	flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
+	return *f;
+}
+
+static void
+lav_dump_smmu_fault(void)
+{
+	if (smmu_va != 0) {
+		vm_offset_t cbf = smmu_va + 0x8000u;    /* CB base +0x4000 + CB4 (4 * 0x1000) */
+		printf("LAVGPU: SMMU fault: GFSR %08x CB4 FSR %08x FAR %08x%08x FSYNR0 %08x SCTLR %08x\n",
+		    rd(smmu_va, 0x48), rd(cbf, 0x58), rd(cbf, 0x64), rd(cbf, 0x60),
+		    rd(cbf, 0x68), rd(cbf, 0x00));
+	}
+}
+
+/*
+ * 0720: Wait until the GPU has written fence >= seq into rptr_va + 0xe00.
+ * timeout_ms == 0 performs a non-blocking poll (for Mesa's fence_passed()).
+ */
+int lavender_gpu_wait_fence(uint32_t seq, uint32_t timeout_ms);
+void lavender_gpu_wait_idle(void);
+uint32_t lavender_gpu_service_submit_async(const uint32_t *dw, uint32_t count, int *status);
+
+int
+lavender_gpu_wait_fence(uint32_t seq, uint32_t timeout_ms)
+{
+	uint64_t deadline;
+	uint32_t done;
+
+	if (!lav_svc_ready || seq == 0) {
+		return 0;
+	}
+	done = lav_fence_read();
+	if ((int32_t)(done - seq) >= 0) {
+		return 0;
+	}
+	if (timeout_ms == 0) {
+		return ETIMEDOUT;
+	}
+	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
+	for (unsigned i = 0;; i++) {
+		done = lav_fence_read();
+		if ((int32_t)(done - seq) >= 0) {
+			return 0;
+		}
+		if (mach_absolute_time() >= deadline) {
+			if (timeout_ms >= 4000) {
+				lav_dump_smmu_fault();
+				printf("LAVGPU: wait fence %u timed out after %u ms (done=%u RPTR=%u WPTR=%u RBBM=%08x)\n",
+				    seq, timeout_ms, done, rd(gpu, A5_CP_RB_RPTR), ring_wptr,
+				    rd(gpu, A5_RBBM_STATUS));
+			}
+			return ETIMEDOUT;
+		}
+		lav_wait_fast(i, 1);
+	}
+}
+
+void
+lavender_gpu_wait_idle(void)
+{
+	uint32_t seq = lav_svc_seq;
+
+	if (lav_svc_ready && seq != 0) {
+		(void)lavender_gpu_wait_fence(seq, 5000);
+	}
+}
+
+/*
+ * 0720: Asynchronous GPU ring submit. Enqueues packets + cache flush +
+ * monotonic CP_MEM_WRITE fence, updates CP_RB_WPTR, and returns immediately
+ * so CPU can record the next Mesa batch while Adreno 512 renders this one.
+ */
+uint32_t
+lavender_gpu_service_submit_async(const uint32_t *dw, uint32_t count, int *status)
+{
+	uint32_t need, seq;
 
 	*status = 0;
 	if (!lav_svc_ready || count == 0 || count > 16384) {
 		*status = EINVAL;
 		return 0;
 	}
+	need = count + 16u;
+	for (unsigned i = 0; ; i++) {
+		uint32_t rptr = rd(gpu, A5_CP_RB_RPTR);
+		uint32_t avail = (rptr - ring_wptr - 1u) & (RING_WORDS - 1u);
+		if (avail >= need) {
+			break;
+		}
+		if (i >= 1500) {
+			lav_dump_smmu_fault();
+			printf("LAVGPU: ring full (RPTR=%u WPTR=%u need=%u RBBM=%08x)\n",
+			    rptr, ring_wptr, need, rd(gpu, A5_RBBM_STATUS));
+			*status = ETIMEDOUT;
+			return 0;
+		}
+		lav_wait_fast(i, 5);
+	}
 	seq = ++lav_svc_seq;
-	ring_wait_polls = 1500;                         /* ~9 s for heavy QuartzCore draws */
 	for (uint32_t i = 0; i < count; i++) {
 		ring_put(dw[i]);
 	}
@@ -2781,33 +2875,29 @@ lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
 	ring_put(0);
 	ring_put(0x12);
 	ring_pkt7(CP_WAIT_FOR_IDLE, 0);
-	ring_pkt7(CP_MEM_WRITE, 3);			/* the fence: a plain CP write, like the user's own */
+	ring_pkt7(CP_MEM_WRITE, 3);
 	ring_put((uint32_t)(rptr_pa + 0xe00));
 	ring_put((uint32_t)((rptr_pa + 0xe00) >> 32));
 	ring_put(seq);
-	ring_pkt7(CP_WAIT_FOR_IDLE, 0);
-	*f = 0;
-	flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
-	if (ring_submit("service stream") != 0) {
-		*status = EIO;
+	ring_flush_written();
+	wr(gpu, A5_CP_RB_WPTR, ring_wptr);
+	ring_nsubmit++;
+	return seq;
+}
+
+uint32_t
+lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
+{
+	uint32_t seq = lavender_gpu_service_submit_async(dw, count, status);
+
+	if (seq == 0 || *status != 0) {
 		return 0;
 	}
-	for (int i = 0; i < 10000; i++) {
-		flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
-		if (*f == seq) {
-			return seq;
-		}
-		lav_wait_fast((unsigned)i, 1);
+	if (lavender_gpu_wait_fence(seq, 10000) != 0) {
+		*status = ETIMEDOUT;
+		return 0;
 	}
-	if (smmu_va != 0) {
-		vm_offset_t cbf = smmu_va + 0x8000u;    /* CB base +0x4000 + CB4 (4 * 0x1000) */
-		printf("LAVGPU: SMMU fault: GFSR %08x CB4 FSR %08x FAR %08x%08x FSYNR0 %08x SCTLR %08x\n",
-		    rd(smmu_va, 0x48), rd(cbf, 0x58), rd(cbf, 0x64), rd(cbf, 0x60),
-		    rd(cbf, 0x68), rd(cbf, 0x00));
-	}
-	printf("LAVGPU: service stream %u: the fence was not written (%08x)\n", seq, *f);
-	*status = ETIMEDOUT;
-	return 0;
+	return seq;
 }
 
 void
@@ -3042,6 +3132,8 @@ lav_service_start(int selftest)
 		}
 		printf("LAVGPU: probe /usr/lib/sweetgl.dylib err=%d\n", sgerr);
 	}
+	*(volatile uint32_t *)(rptr_va + 0xe00) = 0;
+	flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
 	*(volatile uint32_t *)(rptr_va + 0xe00) = 0;
 	flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
 	lav_svc_ready = 1;

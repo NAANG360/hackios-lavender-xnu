@@ -200,6 +200,12 @@ sweet_surface_seed(SweetSurface *s)
 	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_SEED);
 }
 
+uint32_t
+sweet_surface_seed_value(SweetSurface *s)
+{
+	return (s != NULL && s->state != NULL) ? *sweet_surface_seed(s) : 0;
+}
+
 /*
  * Give the surface an id and a table slot; the table holds one retain and a
  * user count (creators, client mappings, kernel holders). Lock held.

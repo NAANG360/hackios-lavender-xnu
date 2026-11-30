@@ -1,0 +1,488 @@
+From: port_ios lavender
+Subject: [PATCH 0720] lavender: async GPU ring submits, seed-tracked BO flushes, and uncapped swap release
+
+1. bsd/dev/lavender_gpu.c: add lavender_gpu_service_submit_async() (enqueues
+   work + monotonic CP_MEM_WRITE fence and returns immediately while Adreno 512
+   runs in parallel with CPU), lavender_gpu_wait_fence(), and
+   lavender_gpu_wait_idle().
+2. iokit/Kernel/arm/SweetSurface.cpp & LavenderGPU.cpp: export
+   sweet_surface_seed_value() and skip per-submit 10 MB cache flushes on
+   imported surfaces whose CPU write seed has not changed (ios-b0s 0242);
+   wire kLavWaitFence (selector 14) to real fence waiting; synchronize BO
+   fences before bufferFree()/clientClose().
+3. iokit/Kernel/arm/SweetFramebuffer.cpp: wait for GPU idle before cache
+   invalidation + memcpy and release copied surfaces immediately when
+   fVig0 == NULL (removes the 2-tick / 20 FPS surface hold throttle).
+
+diff --git a/bsd/dev/lavender_gpu.c b/bsd/dev/lavender_gpu.c
+index 4561f26..b4878da 100644
+--- a/bsd/dev/lavender_gpu.c
++++ b/bsd/dev/lavender_gpu.c
+@@ -2757,19 +2757,113 @@ lavender_gpu_service_ready(void)
+ 	return lav_svc_ready;
+ }
+ 
+-uint32_t
+-lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
++#define RING_WORDS              (RING_BYTES / 4u)
++
++static uint32_t
++lav_fence_read(void)
+ {
+ 	volatile uint32_t *f = (volatile uint32_t *)(rptr_va + 0xe00);
+-	uint32_t seq;
++
++	flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
++	return *f;
++}
++
++static void
++lav_dump_smmu_fault(void)
++{
++	if (smmu_va != 0) {
++		vm_offset_t cbf = smmu_va + 0x8000u;    /* CB base +0x4000 + CB4 (4 * 0x1000) */
++		printf("LAVGPU: SMMU fault: GFSR %08x CB4 FSR %08x FAR %08x%08x FSYNR0 %08x SCTLR %08x\n",
++		    rd(smmu_va, 0x48), rd(cbf, 0x58), rd(cbf, 0x64), rd(cbf, 0x60),
++		    rd(cbf, 0x68), rd(cbf, 0x00));
++	}
++}
++
++/*
++ * 0720: Wait until the GPU has written fence >= seq into rptr_va + 0xe00.
++ * timeout_ms == 0 performs a non-blocking poll (for Mesa's fence_passed()).
++ */
++int lavender_gpu_wait_fence(uint32_t seq, uint32_t timeout_ms);
++void lavender_gpu_wait_idle(void);
++uint32_t lavender_gpu_service_submit_async(const uint32_t *dw, uint32_t count, int *status);
++
++int
++lavender_gpu_wait_fence(uint32_t seq, uint32_t timeout_ms)
++{
++	uint64_t deadline;
++	uint32_t done;
++
++	if (!lav_svc_ready || seq == 0) {
++		return 0;
++	}
++	done = lav_fence_read();
++	if ((int32_t)(done - seq) >= 0) {
++		return 0;
++	}
++	if (timeout_ms == 0) {
++		return ETIMEDOUT;
++	}
++	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
++	for (unsigned i = 0;; i++) {
++		done = lav_fence_read();
++		if ((int32_t)(done - seq) >= 0) {
++			return 0;
++		}
++		if (mach_absolute_time() >= deadline) {
++			if (timeout_ms >= 4000) {
++				lav_dump_smmu_fault();
++				printf("LAVGPU: wait fence %u timed out after %u ms (done=%u RPTR=%u WPTR=%u RBBM=%08x)\n",
++				    seq, timeout_ms, done, rd(gpu, A5_CP_RB_RPTR), ring_wptr,
++				    rd(gpu, A5_RBBM_STATUS));
++			}
++			return ETIMEDOUT;
++		}
++		lav_wait_fast(i, 1);
++	}
++}
++
++void
++lavender_gpu_wait_idle(void)
++{
++	uint32_t seq = lav_svc_seq;
++
++	if (lav_svc_ready && seq != 0) {
++		(void)lavender_gpu_wait_fence(seq, 5000);
++	}
++}
++
++/*
++ * 0720: Asynchronous GPU ring submit. Enqueues packets + cache flush +
++ * monotonic CP_MEM_WRITE fence, updates CP_RB_WPTR, and returns immediately
++ * so CPU can record the next Mesa batch while Adreno 512 renders this one.
++ */
++uint32_t
++lavender_gpu_service_submit_async(const uint32_t *dw, uint32_t count, int *status)
++{
++	uint32_t need, seq;
+ 
+ 	*status = 0;
+ 	if (!lav_svc_ready || count == 0 || count > 16384) {
+ 		*status = EINVAL;
+ 		return 0;
+ 	}
++	need = count + 16u;
++	for (unsigned i = 0; ; i++) {
++		uint32_t rptr = rd(gpu, A5_CP_RB_RPTR);
++		uint32_t avail = (rptr - ring_wptr - 1u) & (RING_WORDS - 1u);
++		if (avail >= need) {
++			break;
++		}
++		if (i >= 1500) {
++			lav_dump_smmu_fault();
++			printf("LAVGPU: ring full (RPTR=%u WPTR=%u need=%u RBBM=%08x)\n",
++			    rptr, ring_wptr, need, rd(gpu, A5_RBBM_STATUS));
++			*status = ETIMEDOUT;
++			return 0;
++		}
++		lav_wait_fast(i, 5);
++	}
+ 	seq = ++lav_svc_seq;
+-	ring_wait_polls = 1500;                         /* ~9 s for heavy QuartzCore draws */
+ 	for (uint32_t i = 0; i < count; i++) {
+ 		ring_put(dw[i]);
+ 	}
+@@ -2781,33 +2875,29 @@ lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
+ 	ring_put(0);
+ 	ring_put(0x12);
+ 	ring_pkt7(CP_WAIT_FOR_IDLE, 0);
+-	ring_pkt7(CP_MEM_WRITE, 3);			/* the fence: a plain CP write, like the user's own */
++	ring_pkt7(CP_MEM_WRITE, 3);
+ 	ring_put((uint32_t)(rptr_pa + 0xe00));
+ 	ring_put((uint32_t)((rptr_pa + 0xe00) >> 32));
+ 	ring_put(seq);
+-	ring_pkt7(CP_WAIT_FOR_IDLE, 0);
+-	*f = 0;
+-	flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
+-	if (ring_submit("service stream") != 0) {
+-		*status = EIO;
++	ring_flush_written();
++	wr(gpu, A5_CP_RB_WPTR, ring_wptr);
++	ring_nsubmit++;
++	return seq;
++}
++
++uint32_t
++lavender_gpu_service_submit(const uint32_t *dw, uint32_t count, int *status)
++{
++	uint32_t seq = lavender_gpu_service_submit_async(dw, count, status);
++
++	if (seq == 0 || *status != 0) {
+ 		return 0;
+ 	}
+-	for (int i = 0; i < 10000; i++) {
+-		flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
+-		if (*f == seq) {
+-			return seq;
+-		}
+-		lav_wait_fast((unsigned)i, 1);
+-	}
+-	if (smmu_va != 0) {
+-		vm_offset_t cbf = smmu_va + 0x8000u;    /* CB base +0x4000 + CB4 (4 * 0x1000) */
+-		printf("LAVGPU: SMMU fault: GFSR %08x CB4 FSR %08x FAR %08x%08x FSYNR0 %08x SCTLR %08x\n",
+-		    rd(smmu_va, 0x48), rd(cbf, 0x58), rd(cbf, 0x64), rd(cbf, 0x60),
+-		    rd(cbf, 0x68), rd(cbf, 0x00));
++	if (lavender_gpu_wait_fence(seq, 10000) != 0) {
++		*status = ETIMEDOUT;
++		return 0;
+ 	}
+-	printf("LAVGPU: service stream %u: the fence was not written (%08x)\n", seq, *f);
+-	*status = ETIMEDOUT;
+-	return 0;
++	return seq;
+ }
+ 
+ void
+@@ -3044,6 +3134,8 @@ lav_service_start(int selftest)
+ 	}
+ 	*(volatile uint32_t *)(rptr_va + 0xe00) = 0;
+ 	flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
++	*(volatile uint32_t *)(rptr_va + 0xe00) = 0;
++	flush_dcache64((addr64_t)(rptr_pa + 0xe00), 64, TRUE);
+ 	lav_svc_ready = 1;
+ 	LavenderGPUStart();
+ 	printf("LAVGPU: service: started\n");
+diff --git a/iokit/Kernel/arm/LavenderGPU.cpp b/iokit/Kernel/arm/LavenderGPU.cpp
+index 764878c..bd9f0e0 100644
+--- a/iokit/Kernel/arm/LavenderGPU.cpp
++++ b/iokit/Kernel/arm/LavenderGPU.cpp
+@@ -35,8 +35,11 @@ int lavender_gpu_service_ready(void);
+ uint32_t lavender_gpu_service_submit(const uint32_t * dwords, uint32_t count, int * status);
+ void LavenderGPUStart(void);
+ void LavenderGPUSelfTest(void);
++uint32_t lavender_gpu_service_submit_async(const uint32_t * dwords, uint32_t count, int * status);
++int lavender_gpu_wait_fence(uint32_t seq, uint32_t timeout_ms);
+ void lavender_gpu_flush_phys(uint64_t pa, uint64_t len);
+ }
++uint32_t sweet_surface_seed_value(SweetSurface * s);
+ 
+ enum {
+ 	kLavInfo        = 0,
+@@ -65,8 +68,11 @@ enum {
+ struct lav_bo {
+ 	IOMemoryDescriptor *    mem;
+ 	IOMemoryMap *           map;
++	SweetSurface *          surf;
+ 	uint64_t                addr;
+ 	uint64_t                size;
++	uint32_t                seed;
++	uint32_t                last_seq;
+ 	bool                    cached;
+ };
+ #define LAV_BUFFER_MAX  (16ull << 20)
+@@ -215,6 +221,20 @@ LavenderGPUUserClient::initWithTask(task_t owningTask, void * securityID, UInt32
+ IOReturn
+ LavenderGPUUserClient::clientClose(void)
+ {
++	uint32_t maxSeq = 0;
++
++	IOLockLock(gLavLock);
++	if (fBos != NULL) {
++		for (uint32_t i = 0; i < LAV_BUFFERS; i++) {
++			if (fBos[i].mem != NULL && (int32_t)(fBos[i].last_seq - maxSeq) > 0) {
++				maxSeq = fBos[i].last_seq;
++			}
++		}
++	}
++	IOLockUnlock(gLavLock);
++	if (maxSeq != 0) {
++		(void)lavender_gpu_wait_fence(maxSeq, 5000);
++	}
+ 	IOLockLock(gLavLock);
+ 	if (fBos != NULL) {
+ 		for (uint32_t i = 0; i < LAV_BUFFERS; i++) {
+@@ -222,6 +242,10 @@ LavenderGPUUserClient::clientClose(void)
+ 				fBos[i].map->release();
+ 				fBos[i].map = NULL;
+ 			}
++			if (fBos[i].surf != NULL) {
++				fBos[i].surf->release();
++				fBos[i].surf = NULL;
++			}
+ 			if (fBos[i].mem != NULL) {
+ 				fBos[i].mem->release();
+ 				fBos[i].mem = NULL;
+@@ -287,8 +311,11 @@ LavenderGPUUserClient::bufferNew(struct lav_buf_new * request)
+ 	}
+ 	fBos[slot].mem = memory;
+ 	fBos[slot].map = NULL;
++	fBos[slot].surf = NULL;
+ 	fBos[slot].addr = memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+ 	fBos[slot].size = size;
++	fBos[slot].seed = 0;
++	fBos[slot].last_seq = 0;
+ 	fBos[slot].cached = false;
+ 	request->handle = slot + 1;
+ 	request->address = fBos[slot].addr;
+@@ -309,21 +336,40 @@ IOReturn
+ LavenderGPUUserClient::bufferFree(uint32_t handle)
+ {
+ 	IOReturn ret = kIOReturnBadArgument;
++	IOMemoryMap * map = NULL;
++	IOMemoryDescriptor * mem = NULL;
++	SweetSurface * surf = NULL;
++	uint32_t waitSeq = 0;
+ 
+ 	IOLockLock(gLavLock);
+ 	if (fBos != NULL && handle >= 1 && handle <= LAV_BUFFERS && fBos[handle - 1].mem != NULL) {
+-		if (fBos[handle - 1].map != NULL) {
+-			fBos[handle - 1].map->release();
+-			fBos[handle - 1].map = NULL;
+-		}
+-		fBos[handle - 1].mem->release();
++		map = fBos[handle - 1].map;
++		mem = fBos[handle - 1].mem;
++		surf = fBos[handle - 1].surf;
++		waitSeq = fBos[handle - 1].last_seq;
++		fBos[handle - 1].map = NULL;
+ 		fBos[handle - 1].mem = NULL;
++		fBos[handle - 1].surf = NULL;
+ 		fBos[handle - 1].addr = 0;
+ 		fBos[handle - 1].size = 0;
++		fBos[handle - 1].seed = 0;
++		fBos[handle - 1].last_seq = 0;
+ 		fBos[handle - 1].cached = false;
+ 		ret = kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(gLavLock);
++	if (waitSeq != 0) {
++		(void)lavender_gpu_wait_fence(waitSeq, 5000);
++	}
++	if (map != NULL) {
++		map->release();
++	}
++	if (surf != NULL) {
++		surf->release();
++	}
++	if (mem != NULL) {
++		mem->release();
++	}
+ 	return ret;
+ }
+ 
+@@ -505,14 +551,18 @@ LavenderGPUUserClient::importSurface(uint32_t surfaceId, uint64_t * outHandle, u
+ 		surf->release();
+ 		return kIOReturnNoResources;
+ 	}
++	uint32_t initSeed = sweet_surface_seed_value(surf);
+ 	surf->memory->retain();
+ 	fBos[slot].mem = surf->memory;
+ 	fBos[slot].map = NULL;
++	fBos[slot].surf = surf;        /* transfers sweet_surface_copy() ref */
+ 	fBos[slot].addr = pa;
+ 	fBos[slot].size = sz;
++	fBos[slot].seed = initSeed;
++	fBos[slot].last_seq = 0;
+ 	fBos[slot].cached = true;
+ 	IOLockUnlock(gLavLock);
+-	surf->release();
++	lavender_gpu_flush_phys(pa, sz);
+ 	*outHandle = slot + 1;
+ 	*outIova = pa;
+ 	*outSize = sz;
+@@ -590,15 +640,30 @@ LavenderGPUUserClient::gemSubmit(IOExternalMethodArguments * args, uint64_t * ou
+ 			uint32_t h = handles[i];
+ 			uint64_t pa = 0;
+ 			uint64_t sz = 0;
+-			bool cached = false;
++			bool needFlush = false;
+ 			IOLockLock(gLavLock);
+-			if (fBos != NULL && h >= 1 && h <= LAV_BUFFERS && fBos[h - 1].mem != NULL) {
+-				pa = fBos[h - 1].addr;
+-				sz = fBos[h - 1].size;
+-				cached = fBos[h - 1].cached;
++			if (fBos != NULL && h >= 1 && h <= LAV_BUFFERS && fBos[h - 1].mem != NULL && fBos[h - 1].cached) {
++				/*
++				 * 0720 (ios-b0s 0242): skip flushing imported SweetSurfaces unless
++				 * their CPU write seed advanced (or they wrap client memory).
++				 */
++				SweetSurface * s = fBos[h - 1].surf;
++				if (s != NULL && !s->wrapped) {
++					uint32_t curSeed = sweet_surface_seed_value(s);
++					if (curSeed != fBos[h - 1].seed) {
++						fBos[h - 1].seed = curSeed;
++						needFlush = true;
++					}
++				} else {
++					needFlush = true;
++				}
++				if (needFlush) {
++					pa = fBos[h - 1].addr;
++					sz = fBos[h - 1].size;
++				}
+ 			}
+ 			IOLockUnlock(gLavLock);
+-			if (cached && pa != 0 && sz != 0) {
++			if (needFlush && pa != 0 && sz != 0) {
+ 				lavender_gpu_flush_phys(pa, sz);
+ 			}
+ 		}
+@@ -618,16 +683,32 @@ LavenderGPUUserClient::gemSubmit(IOExternalMethodArguments * args, uint64_t * ou
+ 		words[i * 4 + 2] = ib[i * 4 + 1];
+ 		words[i * 4 + 3] = ib[i * 4 + 2];
+ 	}
++	int status = 0;
++	uint32_t seq = 0;
++	IOLockLock(gLavLock);
++	seq = lavender_gpu_service_submit_async(words, (uint32_t)(pktBytes / 4), &status);
++	if (seq != 0 && status == 0) {
++		gLavSubmits++;
++		gLavLast = seq;
++		if (fBos != NULL && handles != NULL) {
++			for (uint32_t i = 0; i < handleCount; i++) {
++				uint32_t h = handles[i];
++				if (h >= 1 && h <= LAV_BUFFERS && fBos[h - 1].mem != NULL) {
++					fBos[h - 1].last_seq = seq;
++				}
++			}
++		}
++	}
++	IOLockUnlock(gLavLock);
++	IOFree(words, pktBytes);
+ 	if (ownedBuf != NULL) {
+ 		IOFree(ownedBuf, size);
+ 	}
+-	struct lav_submit_out out;
+-	bzero(&out, sizeof(out));
+-	IOReturn ret = run(words, pktBytes, &out);
+-	if (ret == kIOReturnSuccess) {
+-		*outSeq = out.fence;
++	if (status != 0 || seq == 0) {
++		return kIOReturnIOError;
+ 	}
+-	return ret;
++	*outSeq = seq;
++	return kIOReturnSuccess;
+ }
+ 
+ IOReturn
+@@ -723,9 +804,13 @@ LavenderGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+ 		ret = gemSubmit(args, &args->scalarOutput[0]);
+ 		args->scalarOutputCount = 1;
+ 		break;
+-	case kLavWaitFence:
+-		ret = kIOReturnSuccess;
++	case kLavWaitFence: {
++		uint32_t seq = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
++		uint32_t ms = args->scalarInputCount > 1 ? (uint32_t)args->scalarInput[1] : 5000;
++		int werr = lavender_gpu_wait_fence(seq, ms);
++		ret = werr == 0 ? kIOReturnSuccess : kIOReturnTimeout;
+ 		break;
++	}
+ 	case kLavGetParam:
+ 		if (args->scalarOutputCount < 5) {
+ 			return kIOReturnBadArgument;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a44d9db..b54634c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -75,6 +75,7 @@ static void sweet_bl_log(const char *who, OSDictionary *d);
+ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
+ #if defined(ARM64_BOARD_CONFIG_LAVENDER)
+ extern "C" void lavender_gpu_flush_phys(uint64_t pa, uint64_t len);
++extern "C" void lavender_gpu_wait_idle(void);
+ #endif
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ 
+@@ -571,10 +572,18 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	if (rec != NULL) {
+ 		fb->present(rec);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+-		IOLockLock(fb->fLock);
+-		memcpy(fb->fRetireHold, fb->fShowHold, sizeof(taken));
+-		memcpy(fb->fShowHold, taken, sizeof(taken));
+-		IOLockUnlock(fb->fLock);
++		if (fb->fVig0 != NULL) {
++			IOLockLock(fb->fLock);
++			memcpy(fb->fRetireHold, fb->fShowHold, sizeof(taken));
++			memcpy(fb->fShowHold, taken, sizeof(taken));
++			IOLockUnlock(fb->fLock);
++		} else {
++			/*
++			 * 0720: copy-to-fPixels already finished copying the pixels;
++			 * release immediately instead of holding 2 ticks (which capped CA at 20 FPS).
++			 */
++			sweet_hold_set(taken, false);
++		}
+ 	}
+ 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ }
+@@ -1120,6 +1129,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 			 * 0719: invalidate CPU dcache for GPU-rendered contiguous display
+ 			 * surfaces once per presented frame instead of after every gemSubmit().
+ 			 */
++			lavender_gpu_wait_idle();
+ 			IOByteCount segLen = 0;
+ 			uint64_t pa = s->memory->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+ 			if (pa != 0 && segLen >= last) {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 8ac8153..61276e3 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -200,6 +200,12 @@ sweet_surface_seed(SweetSurface *s)
+ 	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_SEED);
+ }
+ 
++uint32_t
++sweet_surface_seed_value(SweetSurface *s)
++{
++	return (s != NULL && s->state != NULL) ? *sweet_surface_seed(s) : 0;
++}
++
+ /*
+  * Give the surface an id and a table slot; the table holds one retain and a
+  * user count (creators, client mappings, kernel holders). Lock held.

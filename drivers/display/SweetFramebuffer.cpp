@@ -75,6 +75,7 @@ static void sweet_bl_log(const char *who, OSDictionary *d);
 extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
 #if defined(ARM64_BOARD_CONFIG_LAVENDER)
 extern "C" void lavender_gpu_flush_phys(uint64_t pa, uint64_t len);
+extern "C" void lavender_gpu_wait_idle(void);
 #endif
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
@@ -571,10 +572,18 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	if (rec != NULL) {
 		fb->present(rec);
 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
-		IOLockLock(fb->fLock);
-		memcpy(fb->fRetireHold, fb->fShowHold, sizeof(taken));
-		memcpy(fb->fShowHold, taken, sizeof(taken));
-		IOLockUnlock(fb->fLock);
+		if (fb->fVig0 != NULL) {
+			IOLockLock(fb->fLock);
+			memcpy(fb->fRetireHold, fb->fShowHold, sizeof(taken));
+			memcpy(fb->fShowHold, taken, sizeof(taken));
+			IOLockUnlock(fb->fLock);
+		} else {
+			/*
+			 * 0720: copy-to-fPixels already finished copying the pixels;
+			 * release immediately instead of holding 2 ticks (which capped CA at 20 FPS).
+			 */
+			sweet_hold_set(taken, false);
+		}
 	}
 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
 }
@@ -1120,6 +1129,7 @@ AppleCLCD::present(const uint8_t *rec)
 			 * 0719: invalidate CPU dcache for GPU-rendered contiguous display
 			 * surfaces once per presented frame instead of after every gemSubmit().
 			 */
+			lavender_gpu_wait_idle();
 			IOByteCount segLen = 0;
 			uint64_t pa = s->memory->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
 			if (pa != 0 && segLen >= last) {
