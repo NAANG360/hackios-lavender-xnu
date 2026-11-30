@@ -12,7 +12,7 @@ Subject: [PATCH 0721] lavender: early 128 MiB contiguous GPU pool (0341-0346) an
    per-stage verification and automatic fallback on any mismatch.
 
 diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
-index ca14e06..92a7054 100644
+index ca14e06..296f6d7 100644
 --- a/bsd/dev/santoni_sdhci.c
 +++ b/bsd/dev/santoni_sdhci.c
 @@ -380,9 +380,22 @@ struct santoni_gcc_rate {
@@ -53,7 +53,7 @@ index ca14e06..92a7054 100644
  
  	cfg &= ~(GCC_CFG_DIV_MASK | GCC_CFG_SEL_MASK | GCC_CFG_MODE_MASK);
  	cfg |= r->cfg;
-@@ -3933,6 +3948,575 @@ sdhci_verify_highspeed_bus(uint32_t expected_sec_count)
+@@ -3933,6 +3948,578 @@ sdhci_verify_highspeed_bus(uint32_t expected_sec_count)
  	return EIO;
  }
  
@@ -337,6 +337,8 @@ index ca14e06..92a7054 100644
 +		}
 +	}
 +	return best;
++}
++
 +/* Leave HS200: DLL off, feedback clock, 50 MHz, card back to High Speed. */
 +static void
 +speedup_hs200_restore(void)
@@ -445,6 +447,7 @@ index ca14e06..92a7054 100644
 +	return error;
 +}
 +
++/*
 + * HS400 (mode 4), after a verified HS200: card HS200 -> HS (50 MHz) -> 8-bit
 + * DDR -> HS400, host UHS mode 5 with HC_SELECT_IN = 4 (what ABL left), the
 + * CM DLL re-initialised at 192 MHz with the HS200 phase and the SDC4 DDR
@@ -629,7 +632,7 @@ index ca14e06..92a7054 100644
  /*
   * 0719 (upstream 0352): raise the SDM660 Gold (perf) cluster clock (boot-arg
   * sweetcpul=L, PLL ref 19.2 MHz). ABL leaves the Gold RCG on 600 MHz GPLL0 and
-@@ -5075,6 +5659,7 @@ santoni_sdhci_init(void)
+@@ -5075,6 +5662,7 @@ santoni_sdhci_init(void)
  		error = sdhci_verify_highspeed_bus(se.sec_count);
  	}
  	if (!error) {

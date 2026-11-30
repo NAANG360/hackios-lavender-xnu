@@ -4228,6 +4228,8 @@ speedup_pick_phase(uint32_t mask)
 		}
 	}
 	return best;
+}
+
 /* Leave HS200: DLL off, feedback clock, 50 MHz, card back to High Speed. */
 static void
 speedup_hs200_restore(void)
@@ -4336,6 +4338,7 @@ out_hs:
 	return error;
 }
 
+/*
  * HS400 (mode 4), after a verified HS200: card HS200 -> HS (50 MHz) -> 8-bit
  * DDR -> HS400, host UHS mode 5 with HC_SELECT_IN = 4 (what ABL left), the
  * CM DLL re-initialised at 192 MHz with the HS200 phase and the SDC4 DDR

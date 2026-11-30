@@ -70,6 +70,14 @@ on:
         description: "Seconds to wait before starting the Adreno 512 LAVGPU ladder (lavgpudelay=N; lower beats backboardd)"
         required: false
         default: "3"
+      sweetwlan_step:
+        description: "Optional WCN3990 platform probe on verbose iosboot.img (0 = off, 1 = F0b read-only probe)"
+        required: false
+        default: "0"
+      sweetmodem_step:
+        description: "Optional SDM660 MSS/QDSP6 bring-up on verbose iosboot.img (0 = off, 1 = clocks, 2 = MBA, 3 = full MODEM.MDT auth)"
+        required: false
+        default: "0"
   push:
     branches: [main, integration/lavender-ios16-base]
     paths:
@@ -444,9 +452,18 @@ jobs:
             fi
           }
 
+          WIFI_DIAG_ARGS=""
+          SWEETWLAN_STEP="${{ inputs.sweetwlan_step }}"
+          SWEETMODEM_STEP="${{ inputs.sweetmodem_step }}"
+          if [ -n "$SWEETWLAN_STEP" ] && [ "$SWEETWLAN_STEP" != "0" ]; then
+            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetwlan=$SWEETWLAN_STEP sweetwlandelay=6"
+          fi
+          if [ -n "$SWEETMODEM_STEP" ] && [ "$SWEETMODEM_STEP" != "0" ]; then
+            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetmodem=$SWEETMODEM_STEP sweetmodemdelay=20"
+          fi
           # Preferred image: visible verbose boot text over the existing Apple
           # boot mark, with the persistent log ring and detailed CS diagnostics.
-          build_image iosboot.img "sweetlog=1 cs_debug=2" "-enable_kprintf_spam" 0
+          build_image iosboot.img "sweetlog=1 cs_debug=2 $WIFI_DIAG_ARGS" "-enable_kprintf_spam" 0
           # Smaller/less noisy fallback for repeated boots.
           build_image iosboot-quiet.img "" "" 1
 
