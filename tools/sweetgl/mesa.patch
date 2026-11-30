@@ -52,7 +52,7 @@ index 29134ba..0c3fdbb 100644
 diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_context.c b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
 --- a/src/gallium/drivers/freedreno/a5xx/fd5_context.c
 +++ b/src/gallium/drivers/freedreno/a5xx/fd5_context.c
-@@ -39,6 +39,39 @@
+@@ -39,6 +39,38 @@
     free(fd5_ctx);
  }
 
@@ -91,7 +91,7 @@ diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_context.c b/src/gallium/driv
  struct pipe_context *
  fd5_context_create(struct pipe_screen *pscreen, void *priv,
                     unsigned flags) disable_thread_safety_analysis
-@@ -81,6 +114,10 @@
+@@ -81,6 +113,10 @@
     if (!pctx)
        return NULL;
 
