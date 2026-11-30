@@ -3934,6 +3934,79 @@ sdhci_verify_highspeed_bus(uint32_t expected_sec_count)
 }
 
 /*
+ * 0719 (upstream 0352): raise the SDM660 Gold (perf) cluster clock (boot-arg
+ * sweetcpul=L, PLL ref 19.2 MHz). ABL leaves the Gold RCG on 600 MHz GPLL0 and
+ * the PLL at L = 0x20 (614.4 MHz). 1113.6 MHz (L = 0x3a = 58) stays in the
+ * 0.700 V minimum CPR corner (no voltage bump required). Park the RCG on XO,
+ * reprogram PLL L, and switch the RCG to source 3 (the Gold PLL).
+ */
+static int
+sweet_cpul_rcg_update(volatile uint32_t *cmd)
+{
+	*cmd |= 1u;
+	for (int i = 0; i < 1000; i++) {
+		if (!(*cmd & 1u)) {
+			return 0;
+		}
+		delay(1);
+	}
+	return ETIMEDOUT;
+}
+
+static void
+sweet_cpul(void)
+{
+	uint32_t l = 0, oldl, mode, cfg;
+	vm_offset_t pll, rcg;
+	volatile uint32_t *p, *cmd, *cf;
+
+	if (!PE_parse_boot_argn("sweetcpul", &l, sizeof(l)) || l == 0) {
+		return;
+	}
+	if (l > 0x3a) {
+		l = 0x3a;
+	}
+	pll = ml_io_map(0x17816000ull, 0x1000);
+	rcg = ml_io_map(0x17811000ull, 0x1000);
+	if (!pll || !rcg) {
+		printf("SWEET CPUL: no mapping\n");
+		return;
+	}
+	p = (volatile uint32_t *)pll;
+	cmd = (volatile uint32_t *)(rcg + 0x50);
+	cf = (volatile uint32_t *)(rcg + 0x54);
+	oldl = p[1];
+	mode = p[0];
+	cfg = *cf;
+	printf("SWEET CPUL: mode 0x%08x L 0x%x rcg cfg 0x%08x cmd 0x%08x -> L 0x%x\n",
+	    mode, oldl, cfg, *cmd, l);
+	if (l <= oldl || (mode & 7) != 7) {
+		printf("SWEET CPUL: nothing to do\n");
+		return;
+	}
+	*cf = cfg & ~(7u << 8);
+	if (sweet_cpul_rcg_update(cmd)) {
+		*cf = cfg;
+		(void)sweet_cpul_rcg_update(cmd);
+		printf("SWEET CPUL: RCG update to XO timed out\n");
+		return;
+	}
+	p[0] = 0;
+	p[1] = l;
+	(void)p[1];
+	p[0] = 2;
+	delay(10);
+	p[0] = 6;
+	delay(75);
+	p[0] = 7;
+	delay(100);
+	*cf = (cfg & ~(7u << 8)) | (3u << 8);
+	(void)sweet_cpul_rcg_update(cmd);
+	printf("SWEET CPUL: done, mode 0x%08x L 0x%x rcg cfg 0x%08x cmd 0x%08x\n",
+	    p[0], p[1], *cf, *cmd);
+}
+
+/*
  * 0179: sdhci_read_pio()/sdhci_write_pio() already leave the controller
  * recovered before they return an error - sdhci_recover() resets the
  * command/data paths and, if an inhibit bit is still stuck, cycles the card
@@ -5000,6 +5073,9 @@ santoni_sdhci_init(void)
 	if (!error) {
 		stage = "EXT_CSD 8-bit verify";
 		error = sdhci_verify_highspeed_bus(se.sec_count);
+	}
+	if (!error) {
+		sweet_cpul();           /* 0719: boot-arg sweetcpul=L (1113.6 MHz at 0x3a) */
 	}
 	if (!error) {
 		stage = "GPT partition";

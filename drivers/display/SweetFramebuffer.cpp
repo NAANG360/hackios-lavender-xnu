@@ -73,6 +73,9 @@ static void sweet_cons_show(void);
 class OSDictionary;
 static void sweet_bl_log(const char *who, OSDictionary *d);
 extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk/arm/caches.c */
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+extern "C" void lavender_gpu_flush_phys(uint64_t pa, uint64_t len);
+#endif
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 #if defined(SWEET)
@@ -1112,10 +1115,30 @@ AppleCLCD::present(const uint8_t *rec)
 			src = 0;
 		}
 		if (src != 0 && bpe == 4) {
-			for (int32_t y = 0; y < h; y++) {
-				memcpy((void *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
-				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
-				    (size_t)w * 4);
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+			/*
+			 * 0719: invalidate CPU dcache for GPU-rendered contiguous display
+			 * surfaces once per presented frame instead of after every gemSubmit().
+			 */
+			IOByteCount segLen = 0;
+			uint64_t pa = s->memory->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+			if (pa != 0 && segLen >= last) {
+				uint64_t startOff = s->offset + (uint64_t)sy * s->bytesPerRow;
+				if (last > startOff) {
+					lavender_gpu_flush_phys(pa + startOff, last - startOff);
+				}
+			}
+#endif
+			if (dx == 0 && sx == 0 && w == (int32_t)fWidth && s->bytesPerRow == fRowBytes) {
+				memcpy((void *)(dst + (uint64_t)dy * fRowBytes),
+				    (const void *)(src + s->offset + (uint64_t)sy * s->bytesPerRow),
+				    (size_t)h * fRowBytes);
+			} else {
+				for (int32_t y = 0; y < h; y++) {
+					memcpy((void *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+					    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+					    (size_t)w * 4);
+				}
 			}
 		}
 		s->release();
