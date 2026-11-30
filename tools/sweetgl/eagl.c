@@ -1470,6 +1470,7 @@ struct surf_res {
 	uint64_t used;
 };
 #define SURF_RES_MAX 32
+#define SURF_RES_BYTES (64u << 20)
 static struct surf_res surf_res[SURF_RES_MAX];
 static uint64_t surf_res_clock;
 
@@ -1511,6 +1512,23 @@ surf_res_put(const struct surf_res *key, struct pipe_resource *res)
 	surf_res[victim] = *key;
 	surf_res[victim].used = ++surf_res_clock;
 	pipe_resource_reference(&surf_res[victim].res, res);
+	for (;;) {
+		uint64_t bytes = 0;
+		int lru = -1;
+		for (int i = 0; i < SURF_RES_MAX; i++) {
+			if (surf_res[i].res == NULL) {
+				continue;
+			}
+			bytes += (uint64_t)surf_res[i].pitch * surf_res[i].h;
+			if (i != victim && (lru < 0 || surf_res[i].used < surf_res[lru].used)) {
+				lru = i;
+			}
+		}
+		if (bytes <= SURF_RES_BYTES || lru < 0) {
+			break;
+		}
+		pipe_resource_reference(&surf_res[lru].res, NULL);
+	}
 }
 
 
