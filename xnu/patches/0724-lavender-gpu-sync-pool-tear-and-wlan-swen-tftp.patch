@@ -220,7 +220,7 @@ index b54634c..564cb0c 100644
 +			 * mid-refresh (eliminates horizontal tearing while staying 30-60 FPS).
  			 */
 -			sweet_hold_set(taken, false);
-+			SweetSurface *prev[SWEET_FB_MAX_LAYERS];
++			SweetSurface *prev[4];
 +			IOLockLock(fb->fLock);
 +			memcpy(prev, fb->fShowHold, sizeof(prev));
 +			memcpy(fb->fShowHold, taken, sizeof(taken));

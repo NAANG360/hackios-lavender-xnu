@@ -583,7 +583,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			 * 2-tick hold) so backboardd cannot overwrite the live scanout buffer
 			 * mid-refresh (eliminates horizontal tearing while staying 30-60 FPS).
 			 */
-			SweetSurface *prev[SWEET_FB_MAX_LAYERS];
+			SweetSurface *prev[4];
 			IOLockLock(fb->fLock);
 			memcpy(prev, fb->fShowHold, sizeof(prev));
 			memcpy(fb->fShowHold, taken, sizeof(taken));
