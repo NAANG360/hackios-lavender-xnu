@@ -1544,8 +1544,13 @@ wlan_tftp_req(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
 	 * reached the client and 4096/1024 were only tried with the old
 	 * ACK-multiplying window.
 	 */
-	if (s->blk > 448) {
-		s->blk = 448;
+	/*
+	 * 0724: Modem grants 2080-byte GLINK RX intents (run540 confirmed id 1d).
+	 * 1472 B DATA + 4 TFTP + 24 QRTR + 16 GLINK = 1516 B, cutting WLANMDSP.MBN
+	 * from 8616 blocks to 2622 blocks while fitting comfortably in 2080 B intents.
+	 */
+	if (s->blk > 1472) {
+		s->blk = 1472;
 	}
 	/*
 	 * Each DATA also carries a GLINK data header (8 B), a QRTR header
@@ -1747,7 +1752,11 @@ wlan_tftp_tick(uint32_t ms)
 		if (!s->used || s->write || s->sent == 0) {
 			continue;       /* waiting for ACK 0: do not send early */
 		}
-		if (ms - s->last_ms < 100) {
+		/*
+		 * 0724: Wait 1500 loop ticks (~1.8 s), not 100 (~120 ms); 100 ticks
+		 * flooded resends on any brief modem pause and exhausted all 30 GLINK intents.
+		 */
+		if (ms - s->last_ms < 1500) {
 			continue;
 		}
 		s->last_ms = ms;
@@ -3564,31 +3573,49 @@ wlan_rails_on(void)
 	wlan_wait(1200);
 
 	{
-		uint32_t kc[1] = { RPM_KEY_PCCB };
-		uint32_t vc[1] = { 1 };
-		uint32_t k2[3] = { RPM_KEY_PCEN, RPM_KEY_PCMD, RPM_KEY_UV };
-		uint32_t v6[3] = { 2, 2, 1304000 };
-		uint32_t v19[3] = { 2, 2, 3312000 };
+		/*
+		 * 0724: Linux qcom_smd-regulator.c + clk-smd-rpm.c vote swen=1 (software
+		 * enable) + uv on all 4 WCN3990 supplies (ldoa5 0.848V, ldoa9 1.8V,
+		 * ldoa6 1.304V, ldoa19 3.312V) and swen=1 + pccb=1 on clka4 (RF_CLK1).
+		 * Run #540 proved pcen=2 alone left WCN3990 unpowered (TFTP stalled at
+		 * ~492 KB once modem's internal staging buffer filled).
+		 */
+		uint32_t kc[2] = { RPM_KEY_SWEN, RPM_KEY_PCCB };
+		uint32_t vc[2] = { 1, 1 };
+		uint32_t ksw[2] = { RPM_KEY_SWEN, RPM_KEY_UV };
+		uint32_t k4[4] = { RPM_KEY_SWEN, RPM_KEY_PCEN, RPM_KEY_PCMD, RPM_KEY_UV };
+		uint32_t v5[2] = { 1, 848000 };
+		uint32_t v9[4] = { 1, 2, 2, 1800000 };
+		uint32_t v6[4] = { 1, 2, 2, 1304000 };
+		uint32_t v19[4] = { 1, 2, 2, 3312000 };
 		uint32_t want;
 
-		printf("SWEET RPM: step3 clka4 active pccb=1\n");
+		want = rpm_ack_cnt + 1u;
+		(void)rpm_request(5, RPM_SET_ACTIVE, ksw, v5, 2);
+		rpm_wait_rx(gicd, 250, NULL, want);
+
+		want = rpm_ack_cnt + 1u;
+		(void)rpm_request(9, RPM_SET_ACTIVE, k4, v9, 4);
+		rpm_wait_rx(gicd, 250, NULL, want);
+
+		want = rpm_ack_cnt + 1u;
+		(void)rpm_request(6, RPM_SET_ACTIVE, k4, v6, 4);
+		rpm_wait_rx(gicd, 250, NULL, want);
+
+		want = rpm_ack_cnt + 1u;
+		(void)rpm_request(19, RPM_SET_ACTIVE, k4, v19, 4);
+		rpm_wait_rx(gicd, 250, NULL, want);
+
+		printf("SWEET RPM: step3 clka4 active swen=1 pccb=1\n");
 		want = rpm_ack_cnt + 1u;
 		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4, RPM_SET_ACTIVE,
-		    kc, vc, 1);
+		    kc, vc, 2);
 		rpm_wait_rx(gicd, 250, NULL, want);
 
-		printf("SWEET RPM: step3 clka4 sleep pccb=1\n");
+		printf("SWEET RPM: step3 clka4 sleep swen=1 pccb=1\n");
 		want = rpm_ack_cnt + 1u;
 		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4, RPM_SET_SLEEP,
-		    kc, vc, 1);
-		rpm_wait_rx(gicd, 250, NULL, want);
-
-		want = rpm_ack_cnt + 1u;
-		(void)rpm_request(6, RPM_SET_ACTIVE, k2, v6, 3);
-		rpm_wait_rx(gicd, 250, NULL, want);
-
-		want = rpm_ack_cnt + 1u;
-		(void)rpm_request(19, RPM_SET_ACTIVE, k2, v19, 3);
+		    kc, vc, 2);
 		rpm_wait_rx(gicd, 250, NULL, want);
 	}
 	printf("SWEET RPM: votes done acks=%u tx %x/%x rx %x/%x\n", rpm_ack_cnt,

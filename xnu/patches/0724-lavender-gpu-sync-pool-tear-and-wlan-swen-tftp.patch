@@ -1,0 +1,231 @@
+From: port_ios lavender
+Subject: [PATCH 0724] lavender: fix GPU cpuPrep fence race, gPool flush/fragmentation, 1-tick vsync tear fix, and WCN3990 swen+TFTP stall
+
+Fixes every issue found in Run #540 (run539_2.txt):
+1. iokit/Kernel/arm/LavenderGPU.cpp:
+   - Wait for fBos[handle-1].last_seq inside cpuPrep() before returning to CPU,
+     eliminating active-IB/texture races under async submits (0720).
+   - Flush dcache immediately after bzero() on gPool allocations so dirty zero
+     lines from cached kernel VA never evict onto live WC GPU buffers.
+   - Cap gPool at 64 MiB (frees 64 MiB low RAM for apps) and use a dual-ended
+     allocator (BOs >= 1 MiB top-down, small BOs bottom-up) to eliminate
+     fragmentation ("bo new 10485760 failed: e00002bd").
+   - Ensure first-submit cached SweetSurfaces always flush cleanly.
+2. iokit/Kernel/arm/SweetFramebuffer.cpp:
+   - Hold presented surfaces for 1 vsync tick (fShowHold) instead of 0 ticks
+     when fVig0 == NULL, eliminating horizontal screen tearing while staying
+     smooth (30-60 FPS).
+3. bsd/dev/lavender_wlan.c:
+   - Vote swen=1 alongside pcen/pcmd/uv on ldoa5/ldoa9/ldoa6/ldoa19 and
+     swen=1 + pccb=1 on clka4 so WCN3990 rails actually power on.
+   - Fix wlan_tftp_tick() stall timer from 100 ticks (~120 ms) to 1500 (~1.8 s)
+     so transient modem pauses never flood and exhaust all 30 GLINK RX intents.
+   - Raise TFTP block cap from 448 to 1472 bytes (fits in modem's 2080-byte
+     GLINK intents; cuts WLANMDSP.MBN from 8616 to 2622 blocks).
+
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index efc29d3..517374c 100644
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -1544,8 +1544,13 @@ wlan_tftp_req(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
+ 	 * reached the client and 4096/1024 were only tried with the old
+ 	 * ACK-multiplying window.
+ 	 */
+-	if (s->blk > 448) {
+-		s->blk = 448;
++	/*
++	 * 0724: Modem grants 2080-byte GLINK RX intents (run540 confirmed id 1d).
++	 * 1472 B DATA + 4 TFTP + 24 QRTR + 16 GLINK = 1516 B, cutting WLANMDSP.MBN
++	 * from 8616 blocks to 2622 blocks while fitting comfortably in 2080 B intents.
++	 */
++	if (s->blk > 1472) {
++		s->blk = 1472;
+ 	}
+ 	/*
+ 	 * Each DATA also carries a GLINK data header (8 B), a QRTR header
+@@ -1747,7 +1752,11 @@ wlan_tftp_tick(uint32_t ms)
+ 		if (!s->used || s->write || s->sent == 0) {
+ 			continue;       /* waiting for ACK 0: do not send early */
+ 		}
+-		if (ms - s->last_ms < 100) {
++		/*
++		 * 0724: Wait 1500 loop ticks (~1.8 s), not 100 (~120 ms); 100 ticks
++		 * flooded resends on any brief modem pause and exhausted all 30 GLINK intents.
++		 */
++		if (ms - s->last_ms < 1500) {
+ 			continue;
+ 		}
+ 		s->last_ms = ms;
+@@ -3564,31 +3573,49 @@ wlan_rails_on(void)
+ 	wlan_wait(1200);
+ 
+ 	{
+-		uint32_t kc[1] = { RPM_KEY_PCCB };
+-		uint32_t vc[1] = { 1 };
+-		uint32_t k2[3] = { RPM_KEY_PCEN, RPM_KEY_PCMD, RPM_KEY_UV };
+-		uint32_t v6[3] = { 2, 2, 1304000 };
+-		uint32_t v19[3] = { 2, 2, 3312000 };
++		/*
++		 * 0724: Linux qcom_smd-regulator.c + clk-smd-rpm.c vote swen=1 (software
++		 * enable) + uv on all 4 WCN3990 supplies (ldoa5 0.848V, ldoa9 1.8V,
++		 * ldoa6 1.304V, ldoa19 3.312V) and swen=1 + pccb=1 on clka4 (RF_CLK1).
++		 * Run #540 proved pcen=2 alone left WCN3990 unpowered (TFTP stalled at
++		 * ~492 KB once modem's internal staging buffer filled).
++		 */
++		uint32_t kc[2] = { RPM_KEY_SWEN, RPM_KEY_PCCB };
++		uint32_t vc[2] = { 1, 1 };
++		uint32_t ksw[2] = { RPM_KEY_SWEN, RPM_KEY_UV };
++		uint32_t k4[4] = { RPM_KEY_SWEN, RPM_KEY_PCEN, RPM_KEY_PCMD, RPM_KEY_UV };
++		uint32_t v5[2] = { 1, 848000 };
++		uint32_t v9[4] = { 1, 2, 2, 1800000 };
++		uint32_t v6[4] = { 1, 2, 2, 1304000 };
++		uint32_t v19[4] = { 1, 2, 2, 3312000 };
+ 		uint32_t want;
+ 
+-		printf("SWEET RPM: step3 clka4 active pccb=1\n");
+ 		want = rpm_ack_cnt + 1u;
+-		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4, RPM_SET_ACTIVE,
+-		    kc, vc, 1);
++		(void)rpm_request(5, RPM_SET_ACTIVE, ksw, v5, 2);
+ 		rpm_wait_rx(gicd, 250, NULL, want);
+ 
+-		printf("SWEET RPM: step3 clka4 sleep pccb=1\n");
+ 		want = rpm_ack_cnt + 1u;
+-		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4, RPM_SET_SLEEP,
+-		    kc, vc, 1);
++		(void)rpm_request(9, RPM_SET_ACTIVE, k4, v9, 4);
+ 		rpm_wait_rx(gicd, 250, NULL, want);
+ 
+ 		want = rpm_ack_cnt + 1u;
+-		(void)rpm_request(6, RPM_SET_ACTIVE, k2, v6, 3);
++		(void)rpm_request(6, RPM_SET_ACTIVE, k4, v6, 4);
+ 		rpm_wait_rx(gicd, 250, NULL, want);
+ 
+ 		want = rpm_ack_cnt + 1u;
+-		(void)rpm_request(19, RPM_SET_ACTIVE, k2, v19, 3);
++		(void)rpm_request(19, RPM_SET_ACTIVE, k4, v19, 4);
++		rpm_wait_rx(gicd, 250, NULL, want);
++
++		printf("SWEET RPM: step3 clka4 active swen=1 pccb=1\n");
++		want = rpm_ack_cnt + 1u;
++		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4, RPM_SET_ACTIVE,
++		    kc, vc, 2);
++		rpm_wait_rx(gicd, 250, NULL, want);
++
++		printf("SWEET RPM: step3 clka4 sleep swen=1 pccb=1\n");
++		want = rpm_ack_cnt + 1u;
++		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4, RPM_SET_SLEEP,
++		    kc, vc, 2);
+ 		rpm_wait_rx(gicd, 250, NULL, want);
+ 	}
+ 	printf("SWEET RPM: votes done acks=%u tx %x/%x rx %x/%x\n", rpm_ack_cnt,
+diff --git a/iokit/Kernel/arm/LavenderGPU.cpp b/iokit/Kernel/arm/LavenderGPU.cpp
+index eccd635..215533c 100644
+--- a/iokit/Kernel/arm/LavenderGPU.cpp
++++ b/iokit/Kernel/arm/LavenderGPU.cpp
+@@ -121,8 +121,12 @@ static volatile uint32_t gPoolState;    /* 0 untried, 1 running, 2 done */
+ static void
+ lavPoolInit(void)
+ {
++	/*
++	 * 0724: Cap pool at 64 MiB (frees 64 MiB of low RAM for userland apps
++	 * while dual-ended allocation below keeps 10 MiB FBOs unfragmented).
++	 */
+ 	static const uint64_t sizes[] = {
+-		128ull << 20, 64ull << 20, 32ull << 20, 16ull << 20, 8ull << 20, 4ull << 20
++		64ull << 20, 48ull << 20, 32ull << 20, 16ull << 20, 8ull << 20, 4ull << 20
+ 	};
+ 
+ 	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]) && gPool == NULL; i++) {
+@@ -158,6 +162,22 @@ lavPoolTake(uint32_t npages)
+ {
+ 	uint32_t run = 0;
+ 
++	/*
++	 * 0724: Dual-ended allocator. Large BOs (>= 1 MiB, i.e. 64 x 16 KiB
++	 * pages) carve from the top down; small command/shader/atlas BOs carve
++	 * from the bottom up so small allocations never fragment 10 MiB FBOs.
++	 */
++	if (npages >= 64u) {
++		for (uint32_t i = gPoolPages; i > 0; i--) {
++			run = gPoolUsed[i - 1] ? 0 : run + 1;
++			if (run == npages) {
++				uint32_t start = i - 1;
++				memset(gPoolUsed + start, 1, npages);
++				return (int64_t)start;
++			}
++		}
++		return -1;
++	}
+ 	for (uint32_t i = 0; i < gPoolPages; i++) {
+ 		run = gPoolUsed[i] ? 0 : run + 1;
+ 		if (run == npages) {
+@@ -415,6 +435,7 @@ LavenderGPUUserClient::bufferNew(struct lav_buf_new * request)
+ 				npages = 0;
+ 			} else {
+ 				bzero((uint8_t *)gPool->getBytesNoCopy() + (uint64_t)at * LAV_POOL_PAGE, size);
++				lavender_gpu_flush_phys(gPoolPhys + (uint64_t)at * LAV_POOL_PAGE, size);
+ 			}
+ 		} else {
+ 			npages = 0;
+@@ -728,18 +749,27 @@ LavenderGPUUserClient::cpuPrep(uint32_t handle)
+ {
+ 	uint64_t pa = 0;
+ 	uint64_t sz = 0;
++	uint32_t waitSeq = 0;
+ 	bool cached = false;
+ 
+ 	IOLockLock(gLavLock);
+ 	if (fBos != NULL && handle >= 1 && handle <= LAV_BUFFERS && fBos[handle - 1].mem != NULL) {
+ 		pa = fBos[handle - 1].addr;
+ 		sz = fBos[handle - 1].size;
++		waitSeq = fBos[handle - 1].last_seq;
+ 		cached = fBos[handle - 1].cached;
+ 	}
+ 	IOLockUnlock(gLavLock);
+ 	if (pa == 0 || sz == 0) {
+ 		return kIOReturnBadArgument;
+ 	}
++	/*
++	 * 0724: Wait for any in-flight async GPU submit touching this BO before
++	 * Mesa writes or reads it on the CPU (prevents active IB/texture races).
++	 */
++	if (waitSeq != 0) {
++		(void)lavender_gpu_wait_fence(waitSeq, 5000);
++	}
+ 	if (cached) {
+ 		lavender_gpu_flush_phys(pa, sz);
+ 	}
+@@ -804,7 +834,7 @@ LavenderGPUUserClient::gemSubmit(IOExternalMethodArguments * args, uint64_t * ou
+ 				SweetSurface * s = fBos[h - 1].surf;
+ 				if (s != NULL && !s->wrapped) {
+ 					uint32_t curSeed = sweet_surface_seed_value(s);
+-					if (curSeed != fBos[h - 1].seed) {
++					if (curSeed != fBos[h - 1].seed || fBos[h - 1].last_seq == 0) {
+ 						fBos[h - 1].seed = curSeed;
+ 						needFlush = true;
+ 					}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index b54634c..564cb0c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -579,10 +579,16 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			IOLockUnlock(fb->fLock);
+ 		} else {
+ 			/*
+-			 * 0720: copy-to-fPixels already finished copying the pixels;
+-			 * release immediately instead of holding 2 ticks (which capped CA at 20 FPS).
++			 * 0724: hold the presented surface for 1 vsync tick (half the old
++			 * 2-tick hold) so backboardd cannot overwrite the live scanout buffer
++			 * mid-refresh (eliminates horizontal tearing while staying 30-60 FPS).
+ 			 */
+-			sweet_hold_set(taken, false);
++			SweetSurface *prev[SWEET_FB_MAX_LAYERS];
++			IOLockLock(fb->fLock);
++			memcpy(prev, fb->fShowHold, sizeof(prev));
++			memcpy(fb->fShowHold, taken, sizeof(taken));
++			IOLockUnlock(fb->fLock);
++			sweet_hold_set(prev, false);
+ 		}
+ 	}
+ 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);

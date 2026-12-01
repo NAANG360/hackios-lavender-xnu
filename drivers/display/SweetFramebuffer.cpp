@@ -579,10 +579,16 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			IOLockUnlock(fb->fLock);
 		} else {
 			/*
-			 * 0720: copy-to-fPixels already finished copying the pixels;
-			 * release immediately instead of holding 2 ticks (which capped CA at 20 FPS).
+			 * 0724: hold the presented surface for 1 vsync tick (half the old
+			 * 2-tick hold) so backboardd cannot overwrite the live scanout buffer
+			 * mid-refresh (eliminates horizontal tearing while staying 30-60 FPS).
 			 */
-			sweet_hold_set(taken, false);
+			SweetSurface *prev[SWEET_FB_MAX_LAYERS];
+			IOLockLock(fb->fLock);
+			memcpy(prev, fb->fShowHold, sizeof(prev));
+			memcpy(fb->fShowHold, taken, sizeof(taken));
+			IOLockUnlock(fb->fLock);
+			sweet_hold_set(prev, false);
 		}
 	}
 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
