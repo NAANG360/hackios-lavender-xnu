@@ -4983,7 +4983,7 @@ scan_mgmt_rx(const uint8_t *t, uint32_t len)
  * scans heard (each access point with its beacon's information elements, from which a reader
  * tells the network's protection). The modem thread does the work; a caller's scan waits.
  */
-struct topaz_wlan_bss {
+struct lav_wlan_bss {
 	uint8_t bssid[6];
 	uint8_t ssid[32], ssid_length;
 	uint16_t frequency;                         /* MHz */
@@ -4993,29 +4993,29 @@ struct topaz_wlan_bss {
 	uint16_t elements_length;
 	uint8_t elements[768];
 };
-void (*topaz_wlan_ready_hook)(void);
-bool topaz_wlan_ready(void);
-int topaz_wlan_scan(void);
-bool topaz_wlan_heard(unsigned index, struct topaz_wlan_bss *bss);
-void topaz_wlan_address(uint8_t address[6]);
+void (*lav_wlan_ready_hook)(void);
+bool lav_wlan_ready(void);
+int lav_wlan_scan(void);
+bool lav_wlan_heard(unsigned index, struct lav_wlan_bss *bss);
+void lav_wlan_address(uint8_t address[6]);
 
 static volatile bool api_scan_asked;
 static bool api_ready;
 
 bool
-topaz_wlan_ready(void)
+lav_wlan_ready(void)
 {
 	return api_ready;
 }
 
 void
-topaz_wlan_address(uint8_t address[6])
+lav_wlan_address(uint8_t address[6])
 {
 	memcpy(address, our_mac, 6);
 }
 
 int
-topaz_wlan_scan(void)
+lav_wlan_scan(void)
 {
 	if (!api_ready) {
 		return ENXIO;
@@ -5029,7 +5029,7 @@ topaz_wlan_scan(void)
 }
 
 bool
-topaz_wlan_heard(unsigned index, struct topaz_wlan_bss *out)
+lav_wlan_heard(unsigned index, struct lav_wlan_bss *out)
 {
 	if (index >= nbss) {
 		return false;
@@ -5380,8 +5380,8 @@ static uint64_t s_replay;
 static uint8_t *s_mgmt_va;
 static uint64_t s_mgmt_pa;
 
-void (*topaz_wlan_rx_hook)(const uint8_t *frame, size_t length);
-void (*topaz_wlan_link_hook)(bool up);
+void (*lav_wlan_rx_hook)(const uint8_t *frame, size_t length);
+void (*lav_wlan_link_hook)(bool up);
 
 static uint8_t *w_p32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); return p + 4; }
 static uint8_t *w_pmac(uint8_t *p, const uint8_t *mac) { bzero(p, 8); memcpy(p, mac, 6); return p + 8; }
@@ -5697,8 +5697,8 @@ w_build_assoc_req(void)
 static void
 w_link(bool up)
 {
-	if (topaz_wlan_link_hook != NULL) {
-		topaz_wlan_link_hook(up);
+	if (lav_wlan_link_hook != NULL) {
+		lav_wlan_link_hook(up);
 	}
 }
 
@@ -6095,24 +6095,24 @@ w_rx_native(const uint8_t *f, uint32_t len)
 		w_eapol_rx(e, 14 + plen);
 		return;
 	}
-	if (s_state == S_UP && topaz_wlan_rx_hook != NULL) {
+	if (s_state == S_UP && lav_wlan_rx_hook != NULL) {
 		rx_up++;
-		topaz_wlan_rx_hook(e, 14 + plen);
+		lav_wlan_rx_hook(e, 14 + plen);
 	}
 }
 
 /* ---- the C API */
-int topaz_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pass, unsigned pass_len);
-int topaz_wlan_join_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t pmk[32]);
-int topaz_wlan_leave(void);
-bool topaz_wlan_joined(void);
-bool topaz_wlan_transmit(const uint8_t *frame, size_t length);
+int lav_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pass, unsigned pass_len);
+int lav_wlan_join_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t pmk[32]);
+int lav_wlan_leave(void);
+bool lav_wlan_joined(void);
+bool lav_wlan_transmit(const uint8_t *frame, size_t length);
 
 static int w_join_with(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pmk);
 
 /* Blocks until joined or failed (EAUTH: wrong passphrase; ENOENT: not heard; ETIMEDOUT). */
 int
-topaz_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pass, unsigned pass_len)
+lav_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pass, unsigned pass_len)
 {
 	static bool tested, crypto_ok;
 	if (!api_ready || ssid_len == 0 || ssid_len > 32) {
@@ -6136,7 +6136,7 @@ topaz_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, co
 
 /* the same with the PMK already made of the passphrase (what wifid hands over) */
 int
-topaz_wlan_join_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t pmk[32])
+lav_wlan_join_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t pmk[32])
 {
 	if (!api_ready || ssid_len == 0 || ssid_len > 32) {
 		return api_ready ? EINVAL : ENXIO;
@@ -6171,14 +6171,14 @@ w_join_with(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const 
 }
 
 int
-topaz_wlan_leave(void)
+lav_wlan_leave(void)
 {
 	s_leave_asked = true;
 	return 0;
 }
 
 bool
-topaz_wlan_joined(void)
+lav_wlan_joined(void)
 {
 	return s_state == S_UP;
 }
@@ -6191,7 +6191,7 @@ LCK_GRP_DECLARE(wlan_etxq_lck_grp, "lavender_wlan_etxq");
 LCK_MTX_DECLARE(etxq_mtx, &wlan_etxq_lck_grp);
 
 bool
-topaz_wlan_transmit(const uint8_t *frame, size_t length)
+lav_wlan_transmit(const uint8_t *frame, size_t length)
 {
 	if (s_state != S_UP || length < 14 || length > 1514) {
 		return false;
@@ -6321,8 +6321,8 @@ wlan_radio_poll(unsigned ms)
 	if (scan_started && !api_ready) {
 		api_ready = true;
 		LOG("t=%u ms: wlan: radio ready for the rest of the kernel", g_ms);
-		if (topaz_wlan_ready_hook != NULL) {
-			topaz_wlan_ready_hook();
+		if (lav_wlan_ready_hook != NULL) {
+			lav_wlan_ready_hook();
 		}
 	}
 	if (api_ready) {
@@ -6364,7 +6364,7 @@ lavender_wifi_net_tx(mbuf_t packet, size_t length)
 	if (mbuf_copydata(packet, 0, length, frame) != 0) {
 		return false;
 	}
-	return topaz_wlan_transmit(frame, length);
+	return lav_wlan_transmit(frame, length);
 }
 
 static void
@@ -6386,8 +6386,8 @@ static int
 lavender_wifi_sta_power(bool on)
 {
 	lavender_wifi_powered = on;
-	if (!on && topaz_wlan_joined()) {
-		(void)topaz_wlan_leave();
+	if (!on && lav_wlan_joined()) {
+		(void)lav_wlan_leave();
 	}
 	return 0;
 }
@@ -6404,7 +6404,7 @@ lavender_wifi_sta_scan(const struct lavender_sta_scan *what)
 	} else {
 		api_scan_ssid_len = 0;
 	}
-	int err = topaz_wlan_scan();
+	int err = lav_wlan_scan();
 	api_scan_ssid_len = 0;
 	return err;
 }
@@ -6412,10 +6412,10 @@ lavender_wifi_sta_scan(const struct lavender_sta_scan *what)
 static void
 lavender_wifi_sta_heard(void (*each)(const struct lavender_sta_bss *bss, void *context), void *context)
 {
-	struct topaz_wlan_bss tb;
+	struct lav_wlan_bss tb;
 	struct lavender_sta_bss lb;
 
-	for (unsigned i = 0; topaz_wlan_heard(i, &tb); i++) {
+	for (unsigned i = 0; lav_wlan_heard(i, &tb); i++) {
 		bzero(&lb, sizeof(lb));
 		memcpy(lb.bssid, tb.bssid, 6);
 		memcpy(lb.ssid, tb.ssid, tb.ssid_length);
@@ -6447,19 +6447,19 @@ lavender_wifi_sta_join(const struct lavender_sta_join *what)
 		bssid = what->bssid;
 	}
 	if (what->security == LAVENDER_STA_OPEN) {
-		return topaz_wlan_join(what->ssid, what->ssid_length, bssid, NULL, 0);
+		return lav_wlan_join(what->ssid, what->ssid_length, bssid, NULL, 0);
 	}
 	if (what->passphrase_length > 0) {
-		return topaz_wlan_join(what->ssid, what->ssid_length, bssid,
+		return lav_wlan_join(what->ssid, what->ssid_length, bssid,
 		    what->passphrase, what->passphrase_length);
 	}
-	return topaz_wlan_join_pmk(what->ssid, what->ssid_length, bssid, what->pmk);
+	return lav_wlan_join_pmk(what->ssid, what->ssid_length, bssid, what->pmk);
 }
 
 static int
 lavender_wifi_sta_leave(void)
 {
-	return topaz_wlan_leave();
+	return lav_wlan_leave();
 }
 
 static void
@@ -6519,9 +6519,9 @@ lavender_wifi_on_ready(void)
 {
 	uint8_t mac[6];
 
-	topaz_wlan_address(mac);
-	topaz_wlan_rx_hook = lavender_wifi_rx_cb;
-	topaz_wlan_link_hook = lavender_wifi_link_cb;
+	lav_wlan_address(mac);
+	lav_wlan_rx_hook = lavender_wifi_rx_cb;
+	lav_wlan_link_hook = lavender_wifi_link_cb;
 
 	bzero(&lavender_wifi_net_link, sizeof(lavender_wifi_net_link));
 	lavender_wifi_net_link.name = "wcn3990";
@@ -6713,7 +6713,7 @@ lavender_wlan_after_modem(void)
 		if (ready) {
 			if (wlan_glink_start(part)) {
 				if (wlan_mode >= 4) {
-					topaz_wlan_ready_hook = lavender_wifi_on_ready;
+					lav_wlan_ready_hook = lavender_wifi_on_ready;
 					printf("SWEET WLAN: entering radio + en0 event loop (sweetwlan=%u)\n",
 					    wlan_mode);
 					for (i2 = 0; ; i2++) {
