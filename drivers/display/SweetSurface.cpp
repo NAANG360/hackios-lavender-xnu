@@ -386,6 +386,9 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
 	s->elementWidth = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementWidth", 1);
 	s->elementHeight = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementHeight", 1);
 	s->pixelFormat = sweet_dict_u32(props, "IOSurfacePixelFormat", 0);
+	if (s->pixelFormat == 0x77333072u && s->bytesPerElement == 0) {
+		s->bytesPerElement = 4;
+	}
 	s->cacheMode = sweet_dict_u32(props, "IOSurfaceCacheMode", 0);
 	s->offset = sweet_dict_u32(props, "IOSurfaceOffset", 0);
 	if (s->width > SWEET_SURFACE_MAX_DIM || s->height > SWEET_SURFACE_MAX_DIM ||
@@ -1176,6 +1179,12 @@ IOSurfaceRootUserClient::wrapClient(uint32_t selector, IOExternalMethodArguments
 		memcpy(&format, in + 0x10, 4);
 		memcpy(&bpe, in + 0x14, 4);
 		memcpy(&bpr, in + 0x18, 4);
+		if (format == 0x77333072u && bpe == 0) {
+			bpe = 4;
+			if (bpr == 0) {
+				bpr = sweet_row_bytes(width, 1, bpe);
+			}
+		}
 		if (width == 0 || height == 0 || bpe == 0 || bpe > 16 || bpr < (uint64_t)width * bpe) {
 			static uint32_t told;
 			if (told++ < 6) {
