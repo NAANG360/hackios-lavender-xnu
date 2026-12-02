@@ -26,6 +26,8 @@
 #include <mach/vm_page_size.h>
 #include <mach/mach_time.h>
 #include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 
 #include "eagl.h"
 
@@ -2208,30 +2210,164 @@ sgl_write_const(void *at, const void *val, size_t len, vm_prot_t back)
 	return true;
 }
 
+static const char **
+sgl_find_qc_table(const struct mach_header_64 *mh, intptr_t slide,
+    const uint8_t **text_base, size_t *text_size)
+{
+	const uint8_t *cstr = NULL;
+	size_t cstr_len = 0;
+	const uint8_t *data_segs[4];
+	size_t data_lens[4];
+	unsigned ndata = 0;
+	const uint8_t *lc = (const uint8_t *)(mh + 1);
+
+	*text_base = NULL;
+	*text_size = 0;
+	for (uint32_t i = 0; i < mh->ncmds; i++) {
+		const struct load_command *cmd = (const struct load_command *)lc;
+		if (cmd->cmd == LC_SEGMENT_64) {
+			const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+			if (strcmp(seg->segname, "__TEXT") == 0) {
+				*text_base = (const uint8_t *)(uintptr_t)(seg->vmaddr + (uint64_t)slide);
+				*text_size = (size_t)seg->vmsize;
+				const struct section_64 *sec = (const struct section_64 *)(seg + 1);
+				for (uint32_t s = 0; s < seg->nsects; s++) {
+					if (strcmp(sec[s].sectname, "__cstring") == 0) {
+						cstr = (const uint8_t *)(uintptr_t)(sec[s].addr + (uint64_t)slide);
+						cstr_len = (size_t)sec[s].size;
+					}
+				}
+			} else if ((strcmp(seg->segname, "__DATA_CONST") == 0 || strcmp(seg->segname, "__DATA") == 0) &&
+			    ndata < 4) {
+				data_segs[ndata] = (const uint8_t *)(uintptr_t)(seg->vmaddr + (uint64_t)slide);
+				data_lens[ndata] = (size_t)seg->vmsize;
+				ndata++;
+			}
+		}
+		lc += cmd->cmdsize;
+	}
+	if (cstr == NULL || cstr_len < 23) {
+		return NULL;
+	}
+	static const char needle[] = "colorMatrix4x4Bias(s0)";
+	const char *target = NULL;
+	for (size_t o = 0; o + sizeof(needle) <= cstr_len; o++) {
+		if (memcmp(cstr + o, needle, sizeof(needle)) == 0 && (o == 0 || cstr[o - 1] == 0)) {
+			target = (const char *)(cstr + o);
+			break;
+		}
+	}
+	if (target == NULL) {
+		return NULL;
+	}
+	for (unsigned d = 0; d < ndata; d++) {
+		const uintptr_t *p = (const uintptr_t *)data_segs[d];
+		size_t n = data_lens[d] / sizeof(uintptr_t);
+		for (size_t i = 0x13; i + (0x2e - 0x13) <= n; i++) {
+			if (p[i] == (uintptr_t)target) {
+				const char **tbl = (const char **)&p[i - 0x13];
+				if (tbl[0x14] == NULL && tbl[0x26] == NULL && tbl[0x27] == NULL && tbl[0x2d] == NULL) {
+					return tbl;
+				}
+			}
+		}
+	}
+	return NULL;
+}
+
+static uint8_t *
+sgl_find_qc_cases(const uint8_t *text, size_t text_size, uint8_t *out_def)
+{
+	if (text == NULL || text_size < 0x100) {
+		return NULL;
+	}
+	/*
+	 * Locate create_shader()'s 1-byte jump table indexed by (fn - 0x11):
+	 *   idx 2 (fn 0x13 colorMatrix4x4Bias) == 0 (first case)
+	 *   idx 3 (0x14), 0x15 (0x26), 0x16 (0x27), 0x1c (0x2d) == def (>= 0x60)
+	 *   preceded within 32 bytes by arm64 `br xN` (0xd61f0000..0xd61f03ff).
+	 */
+	for (size_t o = 32; o + 0x20 <= text_size; o++) {
+		const uint8_t *b = text + o;
+		if (b[2] != 0) {
+			continue;
+		}
+		uint8_t def = b[3];
+		if (def < 0x60 || b[0x15] != def || b[0x16] != def || b[0x1c] != def) {
+			continue;
+		}
+		if (b[0] == def && b[1] == def && b[4] == def && b[5] == def) {
+			continue;
+		}
+		bool has_br = false;
+		for (size_t back = 4; back <= 32; back += 4) {
+			if (((o - back) & 3) != 0) {
+				continue;
+			}
+			uint32_t insn;
+			memcpy(&insn, text + o - back, 4);
+			if ((insn & 0xfffffc1fu) == 0xd61f0000u) {
+				has_br = true;
+				break;
+			}
+		}
+		if (!has_br) {
+			continue;
+		}
+		*out_def = def;
+		return (uint8_t *)(uintptr_t)(b - 0x11);
+	}
+	return NULL;
+}
+
 static void
 sgl_install_texfns(void)
 {
-	size_t len = 0;
-	const uint8_t *cache = _dyld_get_shared_cache_range(&len);
-	if (cache == NULL) {
+	const char **table = NULL;
+	uint8_t *cases = NULL;
+	uint8_t def = 0xde;
+	const uint8_t *text = NULL;
+	size_t text_size = 0;
+
+	uint32_t nimg = _dyld_image_count();
+	for (uint32_t i = 0; i < nimg; i++) {
+		const char *name = _dyld_get_image_name(i);
+		if (name == NULL) {
+			continue;
+		}
+		size_t nl = strlen(name);
+		if (nl >= 11 && strcmp(name + nl - 11, "/QuartzCore") == 0) {
+			const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+			intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+			table = sgl_find_qc_table(mh, slide, &text, &text_size);
+			if (table != NULL) {
+				cases = sgl_find_qc_cases(text, text_size, &def);
+			}
+			break;
+		}
+	}
+	if (table == NULL || cases == NULL || table[0x13] == NULL ||
+	    strcmp(table[0x13], "colorMatrix4x4Bias(s0)") != 0 || cases[0x13] != 0) {
+		sweet_drm_log("sweetgl: texture function fixes: unexpected QuartzCore (tbl=%p cases=%p def=%#x), not installed",
+		    (void *)table, (void *)cases, def);
 		return;
 	}
-	uint64_t slide = (uint64_t)(uintptr_t)cache - 0x180000000ull;
-	const char **table = (const char **)(uintptr_t)(0x1d5b44a10ull + slide);
-	uint8_t *cases = (uint8_t *)(uintptr_t)(0x18855a1e4ull - 0x11 + slide);
-	if (table[0x13] == NULL || strcmp(table[0x13], "colorMatrix4x4Bias(s0)") != 0 || cases[0x13] != 0) {
-		sweet_drm_log("sweetgl: texture function fixes: unexpected QuartzCore, not installed");
-		return;
-	}
+	sweet_drm_log("sweetgl: QuartzCore texfn table=%p cases=%p def=%#x", (void *)table, (void *)cases, def);
 	for (size_t i = 0; i < sizeof(sgl_texfns) / sizeof(sgl_texfns[0]); i++) {
 		uint8_t fn = sgl_texfns[i].fn, uniforms = sgl_texfns[i].uniforms;
-		if (table[fn] != NULL || cases[fn] != 0xde) {
+		if (table[fn] != NULL || cases[fn] != def) {
 			sweet_drm_log("sweetgl: texture function %#x: unexpected (%p %#x), not installed", fn,
 			    (void *)table[fn], cases[fn]);
 			continue;
 		}
+		/* Only patch 0x27 (uniforms=0x95) if jump-table layout matches def==0xde. */
+		if (uniforms != 0 && uniforms != 0xde && def != 0xde) {
+			sweet_drm_log("sweetgl: texture function %#x: skipped (jump def %#x != 0xde)", fn, def);
+			continue;
+		}
+		bool write_case = (uniforms != 0xde);
 		bool ok = sgl_write_const(&table[fn], &sgl_texfns[i].expr, sizeof(char *), VM_PROT_READ) &&
-		    (uniforms == 0xde || sgl_write_const(&cases[fn], &uniforms, 1, VM_PROT_READ | VM_PROT_EXECUTE));
+		    (!write_case || sgl_write_const(&cases[fn], &uniforms, 1, VM_PROT_READ | VM_PROT_EXECUTE));
 		sweet_drm_log("sweetgl: texture function %#x = %s: %s", fn, sgl_texfns[i].expr, ok ? "installed" : "FAILED");
 	}
 }
