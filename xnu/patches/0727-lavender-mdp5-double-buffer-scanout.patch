@@ -1,0 +1,87 @@
+From: port_ios lavender
+Subject: [PATCH 0727] lavender: enable SDM660 MDSS/MDP5 hardware double-buffered scanout to eliminate screen tearing
+
+Probes SDM660 MDP5 SSPP pipes (0x0c901000 + VIG0..3/RGB0..3/DMA0..1) read-only
+to lock onto whichever pipe ABL left scanning out fPhys (0x9d400000), then enables
+double-buffered hardware page flips via CTL0 (0x0c902000) CTL_FLUSH at vsync.
+Falls back cleanly to the software copy path if no pipe matches or sweetfb_mdp=0.
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 22e2357..c7c8c22 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -160,6 +160,7 @@ public:
+ 	bool          fDirty;
+ 	/* topaz direct MDP scanout (VIG0 / CTL0 from TopazGpuW disp.c) */
+ 	volatile uint32_t *fVig0;
++	uint32_t fFlushMask;
+ 	volatile uint32_t *fCtl0;
+ 	volatile uint32_t *fIntf1;      /* INTF_1 (DSI0) timing engine: refresh diagnostics */
+ 	uint32_t      fIntfFrames;
+@@ -414,6 +415,57 @@ AppleCLCD::start(IOService *provider)
+ 		    r[0x000 / 4], r[0x004 / 4], r[0x008 / 4], r[0x00c / 4], r[0x03c / 4], r[0x040 / 4],
+ 		    r[0x01c / 4], r[0x024 / 4], r[0x090 / 4], r[0x084 / 4]);
+ 	}
++	fFlushMask = 0x20001u;
++#elif defined(ARM64_BOARD_CONFIG_LAVENDER)
++	/*
++	 * 0727: SDM660 MDSS/MDP5 hardware double-buffered scanout (eliminates tearing).
++	 * MDSS base 0x0c900000, MDP5 0x0c901000, CTL0 0x0c902000 (Linux sdm660_config).
++	 * Probe all 10 SSPP pipes read-only and lock onto whichever pipe ABL left
++	 * scanning out fPhys (0x9d400000) with stride fRowBytes; if none matches,
++	 * fVig0 stays NULL and we fall back safely to the software copy path.
++	 */
++	{
++		uint32_t mdpOn = 1;
++		(void)PE_parse_boot_argn("sweetfb_mdp", &mdpOn, sizeof(mdpOn));
++		if (mdpOn != 0) {
++			static const struct {
++				const char *name;
++				uint32_t off;
++				uint32_t flush_bit;
++			} pipes[] = {
++				{ "VIG0", 0x04000u, 1u << 0  }, { "VIG1", 0x06000u, 1u << 1  },
++				{ "VIG2", 0x08000u, 1u << 2  }, { "VIG3", 0x0a000u, 1u << 18 },
++				{ "RGB0", 0x14000u, 1u << 3  }, { "RGB1", 0x16000u, 1u << 4  },
++				{ "RGB2", 0x18000u, 1u << 5  }, { "RGB3", 0x1a000u, 1u << 19 },
++				{ "DMA0", 0x24000u, 1u << 11 }, { "DMA1", 0x26000u, 1u << 12 },
++			};
++			volatile uint32_t *ctl0 = (volatile uint32_t *)ml_io_map(0x0c902000u, 0x1000u);
++			if (ctl0 != NULL) {
++				for (unsigned p = 0; p < sizeof(pipes) / sizeof(pipes[0]); p++) {
++					volatile uint32_t *pipe = (volatile uint32_t *)ml_io_map(0x0c901000u + pipes[p].off, 0x1000u);
++					if (pipe == NULL) {
++						continue;
++					}
++					uint32_t src = pipe[0x14 / 4];
++					uint32_t str = pipe[0x24 / 4] & 0xffffu;
++					if (src == (uint32_t)fPhys && str == fRowBytes) {
++						fVig0 = pipe;
++						fCtl0 = ctl0;
++						fFlushMask = (1u << 17) | pipes[p].flush_bit;
++						IOLog("SWEET FB: lavender MDP5 matched %s at %#x (src %#x stride %u flush %#x)\n",
++						    pipes[p].name, 0x0c901000u + pipes[p].off, src, str, fFlushMask);
++						break;
++					}
++				}
++				if (fVig0 == NULL) {
++					IOLog("SWEET FB: lavender MDP5: no pipe matched fPhys %#llx stride %u (using copy path)\n",
++					    (unsigned long long)fPhys, fRowBytes);
++				}
++			}
++		}
++	}
++#endif
++#if !defined(ARM64_BOARD_CONFIG_SANTONI)
+ 	if (fVig0 != NULL && fCtl0 != NULL) {
+ 		fBootSrc = fVig0[0x14 / 4];
+ 		fBootStride = fVig0[0x24 / 4];
+@@ -694,7 +746,7 @@ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
+ 	fVig0[0x14 / 4] = (uint32_t)pa;
+ 	fVig0[0x24 / 4] = stride;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	fCtl0[0x18 / 4] = 0x20001;      /* flush VIG0 + CTL: latched at the next vsync */
++	fCtl0[0x18 / 4] = fFlushMask ? fFlushMask : 0x20001u; /* flush active pipe + CTL at vsync */
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	fScanPhys = pa;
+ 	fScanStride = stride;
