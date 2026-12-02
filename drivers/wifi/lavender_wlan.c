@@ -1565,6 +1565,15 @@ wlan_tftp_req(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
 		s->blk = 1472;
 	}
 	/*
+	 * 0726: Modem only grants two GLINK RX intents >= 1508 B (id 1d 2080 B
+	 * and id 1e 1508 B). With wsize=10, block 3 stalls on "glink no intent",
+	 * the modem waits for all 10 blocks, never ACKs, and hits SSR FATAL.
+	 * Cap wsize=1 so OACK negotiates 1 block per ACK (RFC 7440).
+	 */
+	if (s->wsize > 1) {
+		s->wsize = 1;
+	}
+	/*
 	 * Each DATA also carries a GLINK data header (8 B), a QRTR header
 	 * (~24 B) and the 4-byte TFTP header, and the modem only accepts a
 	 * packet that fits an RX intent it granted. If those intents are

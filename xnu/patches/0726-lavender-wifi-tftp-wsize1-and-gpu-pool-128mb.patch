@@ -1,0 +1,68 @@
+From: port_ios lavender
+Subject: [PATCH 0726] lavender: fix WCN3990 TFTP wsize=1 deadlock and restore 128 MiB GPU pool without blocking fallback
+
+Fixes two root causes from Run #544 boot log:
+1. bsd/dev/lavender_wlan.c: cap TFTP wsize to 1 so OACK negotiates 1 block
+   per ACK, preventing WLANMDSP.MBN from stalling on the modem's two large
+   GLINK RX intents and crashing with SSR FATAL.
+2. iokit/Kernel/arm/LavenderGPU.cpp: restore 128 MiB early contiguous GPU
+   pool (with 96/64 MiB fallbacks) so backboardd + sweetgl have headroom for
+   full-screen app surfaces, and skip the slow live kmem_alloc_contig
+   fallback for >= 256 KiB BOs when gPool is active.
+---
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index 6a8fc99..ff9e3f2 100644
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -1564,6 +1564,15 @@ wlan_tftp_req(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
+ 	if (s->blk > 1472) {
+ 		s->blk = 1472;
+ 	}
++	/*
++	 * 0726: Modem only grants two GLINK RX intents >= 1508 B (id 1d 2080 B
++	 * and id 1e 1508 B). With wsize=10, block 3 stalls on "glink no intent",
++	 * the modem waits for all 10 blocks, never ACKs, and hits SSR FATAL.
++	 * Cap wsize=1 so OACK negotiates 1 block per ACK (RFC 7440).
++	 */
++	if (s->wsize > 1) {
++		s->wsize = 1;
++	}
+ 	/*
+ 	 * Each DATA also carries a GLINK data header (8 B), a QRTR header
+ 	 * (~24 B) and the 4-byte TFTP header, and the modem only accepts a
+diff --git a/iokit/Kernel/arm/LavenderGPU.cpp b/iokit/Kernel/arm/LavenderGPU.cpp
+index 215533c..02443a2 100644
+--- a/iokit/Kernel/arm/LavenderGPU.cpp
++++ b/iokit/Kernel/arm/LavenderGPU.cpp
+@@ -122,11 +122,12 @@ static void
+ lavPoolInit(void)
+ {
+ 	/*
+-	 * 0724: Cap pool at 64 MiB (frees 64 MiB of low RAM for userland apps
+-	 * while dual-ended allocation below keeps 10 MiB FBOs unfragmented).
++	 * 0726: Restore 128 MiB pool (with 96/64 MiB fallbacks). 64 MiB filled
++	 * once backboardd + sweetgl (64 MiB surface cache) opened Phone/Photos/
++	 * Spotlight, causing 10 MiB BO OOMs (0xe00002bd) and black app screens.
+ 	 */
+ 	static const uint64_t sizes[] = {
+-		64ull << 20, 48ull << 20, 32ull << 20, 16ull << 20, 8ull << 20, 4ull << 20
++		128ull << 20, 96ull << 20, 64ull << 20, 48ull << 20, 32ull << 20, 16ull << 20
+ 	};
+ 
+ 	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]) && gPool == NULL; i++) {
+@@ -441,9 +442,13 @@ LavenderGPUUserClient::bufferNew(struct lav_buf_new * request)
+ 			npages = 0;
+ 		}
+ 	}
+-	if (memory == NULL) {
++	if (memory == NULL && (gPool == NULL || size < (256ull << 10))) {
+ 		npages = 0;
+-		/* below 4 GB and in one piece: fallback if pool is absent or full */
++		/*
++		 * 0726: Only fall back to live contiguous allocation when no pool exists
++		 * or for small (< 256 KiB) BOs. Large (>= 256 KiB) live contiguous allocs
++		 * after boot never succeed and stall for ~100 ms scanning 158k pages.
++		 */
+ 		memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
+ 		    size, 0x00000000FFFFF000ULL);
