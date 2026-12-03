@@ -1,0 +1,279 @@
+From: port_ios lavender
+Subject: [PATCH 0729] lavender: early-attach Wi-Fi en0 before wifid, fix MDP5 CTL_FLUSH sync, partial-rect backBuffer seed, and scatter-gather GPU dcache flush
+
+Fixes two major daily-driver blockers:
+1. bsd/dev/lavender_wlan.c: attach en0 + IO80211Controller + lavender_sta early
+   in lavender_wlan_thread() when sweetwlan>=4 (before wifid boots at ~12 s),
+   gating TX/scan/join on lavender_wifi_radio_ready until WCN3990 WMI READY
+   completes. Prevents Settings -> Wi-Fi from staying permanently greyed out
+   and Control Center's Wi-Fi toggle from snapping back off.
+2. iokit/Kernel/arm/SweetFramebuffer.cpp:
+   - Poll MDP5 CTL_FLUSH clear (waitCtlFlush, 20 ms cap) before writing into
+     backBuffer() so the CPU never overwrites a buffer still being scanned out.
+   - Seed backBuffer() from the current front buffer on partial-screen / overlay
+     swaps so alerts, sheets, and Control Center do not show 2-frame-old ghosts.
+   - Loop over all physical segments in present() when invalidating CPU dcache
+     for GPU-rendered surfaces, fixing stale-cache tile glitches on
+     non-contiguous surfaces.
+---
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index 7c5a3fc..302a74c 100644
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -6410,6 +6410,8 @@ wlan_radio_poll(unsigned ms)
+  * ========================================================================= */
+ 
+ static bool lavender_wifi_powered = true;
++static bool lavender_wifi_attached = false;
++static bool lavender_wifi_radio_ready = false;
+ static struct lavender_net_link lavender_wifi_net_link;
+ static struct lavender_sta_ops lavender_wifi_sta_ops;
+ 
+@@ -6418,7 +6420,7 @@ lavender_wifi_net_tx(mbuf_t packet, size_t length)
+ {
+ 	uint8_t frame[LAVENDER_NET_FRAME_MAX];
+ 
+-	if (length < 14 || length > sizeof(frame)) {
++	if (!lavender_wifi_radio_ready || length < 14 || length > sizeof(frame)) {
+ 		return false;
+ 	}
+ 	if (mbuf_copydata(packet, 0, length, frame) != 0) {
+@@ -6446,7 +6448,7 @@ static int
+ lavender_wifi_sta_power(bool on)
+ {
+ 	lavender_wifi_powered = on;
+-	if (!on && lav_wlan_joined()) {
++	if (!on && lavender_wifi_radio_ready && lav_wlan_joined()) {
+ 		(void)lav_wlan_leave();
+ 	}
+ 	return 0;
+@@ -6458,6 +6460,9 @@ lavender_wifi_sta_scan(const struct lavender_sta_scan *what)
+ 	if (!lavender_wifi_powered) {
+ 		return ENETDOWN;
+ 	}
++	if (!lavender_wifi_radio_ready) {
++		return 0;
++	}
+ 	if (what != NULL && what->ssid_length > 0 && what->ssid_length <= 32) {
+ 		memcpy(api_scan_ssid, what->ssid, what->ssid_length);
+ 		api_scan_ssid_len = what->ssid_length;
+@@ -6498,7 +6503,7 @@ lavender_wifi_sta_join(const struct lavender_sta_join *what)
+ 	if (what == NULL || what->ssid_length == 0 || what->ssid_length > 32) {
+ 		return EINVAL;
+ 	}
+-	if (!lavender_wifi_powered) {
++	if (!lavender_wifi_powered || !lavender_wifi_radio_ready) {
+ 		return ENETDOWN;
+ 	}
+ 	const uint8_t *bssid = NULL;
+@@ -6519,6 +6524,9 @@ lavender_wifi_sta_join(const struct lavender_sta_join *what)
+ static int
+ lavender_wifi_sta_leave(void)
+ {
++	if (!lavender_wifi_radio_ready) {
++		return 0;
++	}
+ 	return lav_wlan_leave();
+ }
+ 
+@@ -6530,6 +6538,10 @@ lavender_wifi_sta_state(struct lavender_sta_state *st)
+ 		st->phase = LAVENDER_STA_OFF;
+ 		return;
+ 	}
++	if (!lavender_wifi_radio_ready) {
++		st->phase = LAVENDER_STA_IDLE;
++		return;
++	}
+ 	if (s_state == S_UP) {
+ 		st->phase = LAVENDER_STA_JOINED;
+ 	} else if (s_state != S_IDLE) {
+@@ -6575,14 +6587,11 @@ lavender_wifi_sta_channels(struct lavender_sta_channel *channels, unsigned most)
+ }
+ 
+ static void
+-lavender_wifi_on_ready(void)
++lavender_wifi_attach_iface(const uint8_t mac[6])
+ {
+-	uint8_t mac[6];
+-
+-	lav_wlan_address(mac);
+-	lav_wlan_rx_hook = lavender_wifi_rx_cb;
+-	lav_wlan_link_hook = lavender_wifi_link_cb;
+-
++	if (lavender_wifi_attached) {
++		return;
++	}
+ 	bzero(&lavender_wifi_net_link, sizeof(lavender_wifi_net_link));
+ 	lavender_wifi_net_link.name = "wcn3990";
+ 	memcpy(lavender_wifi_net_link.address, mac, 6);
+@@ -6603,7 +6612,36 @@ lavender_wifi_on_ready(void)
+ 	lavender_wifi_sta_ops.channels = lavender_wifi_sta_channels;
+ 	memcpy(lavender_wifi_sta_ops.address, mac, 6);
+ 	lavender_sta_attach(&lavender_wifi_sta_ops);
+-	printf("SWEET WLAN: attached en0 + Apple80211 station (MAC %02x:%02x:%02x:%02x:%02x:%02x)\n",
++	lavender_wifi_attached = true;
++}
++
++static void
++lavender_wifi_attach_early(void)
++{
++	static const uint8_t fallback_mac[6] = { 0x02, 0x4c, 0x41, 0x56, 0x39, 0x90 };
++
++	if (lavender_wifi_attached) {
++		return;
++	}
++	lavender_wifi_attach_iface(fallback_mac);
++	printf("SWEET WLAN: early-attached en0 + Apple80211 station (waiting for WCN3990 radio)\n");
++}
++
++static void
++lavender_wifi_on_ready(void)
++{
++	uint8_t mac[6];
++
++	lav_wlan_address(mac);
++	lav_wlan_rx_hook = lavender_wifi_rx_cb;
++	lav_wlan_link_hook = lavender_wifi_link_cb;
++	if (!lavender_wifi_attached) {
++		lavender_wifi_attach_iface(mac);
++	} else {
++		memcpy(lavender_wifi_sta_ops.address, mac, 6);
++	}
++	lavender_wifi_radio_ready = true;
++	printf("SWEET WLAN: WCN3990 radio ready on en0 (MAC %02x:%02x:%02x:%02x:%02x:%02x)\n",
+ 	    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+ }
+ 
+@@ -6781,6 +6819,7 @@ lavender_wlan_after_modem(void)
+ 						if (sk != NULL && (*sk & 1u) != 0) {
+ 							printf("SWEET WLAN: SSR FATAL (slave-kernel %08x), dropping en0\n",
+ 							    *sk);
++							lavender_wifi_radio_ready = false;
+ 							lavender_net_link_state(false);
+ 							lavender_sta_lost(ENETDOWN);
+ 							break;
+@@ -6838,6 +6877,14 @@ lavender_wlan_thread(__unused void *arg, __unused wait_result_t wr_)
+ 		delay_s = 300;
+ 	}
+ 	if (wlan_mode >= 2) {
++		/*
++		 * 0729: Attach en0 + IO80211Controller before wifid starts (~12 s)
++		 * so Settings -> Wi-Fi is not permanently greyed out and Control
++		 * Center does not snap the toggle off while WCN3990 boots.
++		 */
++		if (wlan_mode >= 4) {
++			lavender_wifi_attach_early();
++		}
+ 		/*
+ 		 * 0760: the RPM/AOSS does not tolerate the IPC kick before the
+ 		 * modem authenticates (0759 panicked at t=75 with an
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index de986cb..f5f35ed 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -182,6 +182,7 @@ public:
+ 	bool          fConsShown;     /* console frames on the panel (no iOS frame yet) */
+ 	void          flipFrom(const uint8_t *src, uint32_t srcStride);
+ 	uint8_t      *backBuffer(void) { return (uint8_t *)fFlip[fFlipIdx ^ 1]->getBytesNoCopy(); }
++	void          waitCtlFlush(void);
+ 	void          flipBack(void);
+ 	IOBufferMemoryDescriptor *fCons;    /* console shadow frame (cached, contiguous) */
+ 	uint64_t      fConsPhys;
+@@ -950,6 +951,7 @@ void
+ AppleCLCD::fadeStep(const uint8_t *src, uint32_t srcStride, uint32_t step)
+ {
+ 	uint8_t *orig = (uint8_t *)fFadeOrig->getBytesNoCopy();
++	waitCtlFlush();
+ 	uint8_t *out = backBuffer();
+ 	if (step == 0) {
+ 		/* snapshot what is on screen (one slow read of the frame) */
+@@ -972,6 +974,22 @@ AppleCLCD::fadeStep(const uint8_t *src, uint32_t srcStride, uint32_t step)
+ 	flipBack();
+ }
+ 
++/* Wait for the previous MDP5 CTL_FLUSH to latch at vsync before reusing backBuffer(). */
++void
++AppleCLCD::waitCtlFlush(void)
++{
++	if (fCtl0 == NULL) {
++		return;
++	}
++	uint32_t mask = fFlushMask ? fFlushMask : 0x20001u;
++	for (uint32_t i = 0; i < 200; i++) {
++		if ((fCtl0[0x18 / 4] & mask) == 0) {
++			return;
++		}
++		delay(100);
++	}
++}
++
+ /* Clean the back buffer and point the MDP at it (latched at its vsync). */
+ void
+ AppleCLCD::flipBack(void)
+@@ -985,6 +1003,7 @@ AppleCLCD::flipBack(void)
+ void
+ AppleCLCD::flipFrom(const uint8_t *src, uint32_t srcStride)
+ {
++	waitCtlFlush();
+ 	uint8_t *dst = backBuffer();
+ 	if (srcStride == fRowBytes) {
+ 		memcpy(dst, src, (size_t)fRowBytes * fHeight);
+@@ -1109,7 +1128,29 @@ AppleCLCD::present(const uint8_t *rec)
+ 	 * framebuffer showed every multi-layer frame (dims, apps) drawn top-down.
+ 	 */
+ 	uint8_t *dst = fFlip[0] != NULL ? backBuffer() : (uint8_t *)fPixels;
+-	if (fFlip[0] == NULL && fVig0 != NULL && fScanPhys != fBootSrc) {
++	if (fFlip[0] != NULL) {
++		waitCtlFlush();
++		bool fullCover = false;
++		for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
++			uint32_t lid = get32(rec, 0x54 + 4 * l);
++			if (!(mask & (1u << l)) || lid == 0) {
++				continue;
++			}
++			const uint8_t *lb = rec + 0xc4 + 16 * l;
++			int32_t ldx = (int32_t)get32(lb, 0) - fOffX;
++			int32_t ldy = (int32_t)get32(lb, 4) - fOffY;
++			int32_t lw = (int32_t)get32(lb, 8);
++			int32_t lh = (int32_t)get32(lb, 12);
++			if ((lw <= 0 && lh <= 0) ||
++			    (ldx <= 0 && ldy <= 0 && ldx + lw >= (int32_t)fWidth && ldy + lh >= (int32_t)fHeight)) {
++				fullCover = true;
++				break;
++			}
++		}
++		if (!fullCover) {
++			memcpy(dst, fFlip[fFlipIdx]->getBytesNoCopy(), (size_t)fRowBytes * fHeight);
++		}
++	} else if (fVig0 != NULL && fScanPhys != fBootSrc) {
+ 		scanFrom(fBootSrc, fBootStride);
+ 	}
+ 
+@@ -1203,12 +1244,21 @@ AppleCLCD::present(const uint8_t *rec)
+ 			 * surfaces once per presented frame instead of after every gemSubmit().
+ 			 */
+ 			lavender_gpu_wait_idle();
+-			IOByteCount segLen = 0;
+-			uint64_t pa = s->memory->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+-			if (pa != 0 && segLen >= last) {
+-				uint64_t startOff = s->offset + (uint64_t)sy * s->bytesPerRow;
+-				if (last > startOff) {
+-					lavender_gpu_flush_phys(pa + startOff, last - startOff);
++			uint64_t startOff = s->offset + (uint64_t)sy * s->bytesPerRow;
++			if (last > startOff) {
++				uint64_t pos = startOff;
++				while (pos < last) {
++					IOByteCount segLen = 0;
++					uint64_t pa = s->memory->getPhysicalSegment(pos, &segLen, kIOMemoryMapperNone);
++					if (pa == 0 || segLen == 0) {
++						break;
++					}
++					uint64_t chunk = last - pos;
++					if (chunk > segLen) {
++						chunk = segLen;
++					}
++					lavender_gpu_flush_phys(pa, chunk);
++					pos += chunk;
+ 				}
+ 			}
+ #endif

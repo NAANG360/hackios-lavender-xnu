@@ -71,13 +71,13 @@ on:
         required: false
         default: "3"
       sweetwlan_step:
-        description: "Optional WCN3990 platform probe on verbose iosboot.img (0 = off, 1 = F0b read-only probe)"
+        description: "WCN3990 Wi-Fi bring-up level (0 = off, 1 = F0b probe, 4 = full WCN3990 radio + en0/Apple80211)"
         required: false
-        default: "0"
+        default: "4"
       sweetmodem_step:
-        description: "Optional SDM660 MSS/QDSP6 bring-up on verbose iosboot.img (0 = off, 1 = clocks, 2 = MBA, 3 = full MODEM.MDT auth)"
+        description: "SDM660 MSS/QDSP6 bring-up level (0 = off, 1 = clocks, 2 = MBA, 3 = full MODEM.MDT auth)"
         required: false
-        default: "0"
+        default: "3"
       extra_boot_args:
         description: "Optional space-separated extra XNU boot-args appended to COMMON (e.g. sweetfb_mdp=0 sweetfb_stayon=1)"
         required: false

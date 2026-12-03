@@ -182,6 +182,7 @@ public:
 	bool          fConsShown;     /* console frames on the panel (no iOS frame yet) */
 	void          flipFrom(const uint8_t *src, uint32_t srcStride);
 	uint8_t      *backBuffer(void) { return (uint8_t *)fFlip[fFlipIdx ^ 1]->getBytesNoCopy(); }
+	void          waitCtlFlush(void);
 	void          flipBack(void);
 	IOBufferMemoryDescriptor *fCons;    /* console shadow frame (cached, contiguous) */
 	uint64_t      fConsPhys;
@@ -950,6 +951,7 @@ void
 AppleCLCD::fadeStep(const uint8_t *src, uint32_t srcStride, uint32_t step)
 {
 	uint8_t *orig = (uint8_t *)fFadeOrig->getBytesNoCopy();
+	waitCtlFlush();
 	uint8_t *out = backBuffer();
 	if (step == 0) {
 		/* snapshot what is on screen (one slow read of the frame) */
@@ -972,6 +974,22 @@ AppleCLCD::fadeStep(const uint8_t *src, uint32_t srcStride, uint32_t step)
 	flipBack();
 }
 
+/* Wait for the previous MDP5 CTL_FLUSH to latch at vsync before reusing backBuffer(). */
+void
+AppleCLCD::waitCtlFlush(void)
+{
+	if (fCtl0 == NULL) {
+		return;
+	}
+	uint32_t mask = fFlushMask ? fFlushMask : 0x20001u;
+	for (uint32_t i = 0; i < 200; i++) {
+		if ((fCtl0[0x18 / 4] & mask) == 0) {
+			return;
+		}
+		delay(100);
+	}
+}
+
 /* Clean the back buffer and point the MDP at it (latched at its vsync). */
 void
 AppleCLCD::flipBack(void)
@@ -985,6 +1003,7 @@ AppleCLCD::flipBack(void)
 void
 AppleCLCD::flipFrom(const uint8_t *src, uint32_t srcStride)
 {
+	waitCtlFlush();
 	uint8_t *dst = backBuffer();
 	if (srcStride == fRowBytes) {
 		memcpy(dst, src, (size_t)fRowBytes * fHeight);
@@ -1109,7 +1128,29 @@ AppleCLCD::present(const uint8_t *rec)
 	 * framebuffer showed every multi-layer frame (dims, apps) drawn top-down.
 	 */
 	uint8_t *dst = fFlip[0] != NULL ? backBuffer() : (uint8_t *)fPixels;
-	if (fFlip[0] == NULL && fVig0 != NULL && fScanPhys != fBootSrc) {
+	if (fFlip[0] != NULL) {
+		waitCtlFlush();
+		bool fullCover = false;
+		for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
+			uint32_t lid = get32(rec, 0x54 + 4 * l);
+			if (!(mask & (1u << l)) || lid == 0) {
+				continue;
+			}
+			const uint8_t *lb = rec + 0xc4 + 16 * l;
+			int32_t ldx = (int32_t)get32(lb, 0) - fOffX;
+			int32_t ldy = (int32_t)get32(lb, 4) - fOffY;
+			int32_t lw = (int32_t)get32(lb, 8);
+			int32_t lh = (int32_t)get32(lb, 12);
+			if ((lw <= 0 && lh <= 0) ||
+			    (ldx <= 0 && ldy <= 0 && ldx + lw >= (int32_t)fWidth && ldy + lh >= (int32_t)fHeight)) {
+				fullCover = true;
+				break;
+			}
+		}
+		if (!fullCover) {
+			memcpy(dst, fFlip[fFlipIdx]->getBytesNoCopy(), (size_t)fRowBytes * fHeight);
+		}
+	} else if (fVig0 != NULL && fScanPhys != fBootSrc) {
 		scanFrom(fBootSrc, fBootStride);
 	}
 
@@ -1203,12 +1244,21 @@ AppleCLCD::present(const uint8_t *rec)
 			 * surfaces once per presented frame instead of after every gemSubmit().
 			 */
 			lavender_gpu_wait_idle();
-			IOByteCount segLen = 0;
-			uint64_t pa = s->memory->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
-			if (pa != 0 && segLen >= last) {
-				uint64_t startOff = s->offset + (uint64_t)sy * s->bytesPerRow;
-				if (last > startOff) {
-					lavender_gpu_flush_phys(pa + startOff, last - startOff);
+			uint64_t startOff = s->offset + (uint64_t)sy * s->bytesPerRow;
+			if (last > startOff) {
+				uint64_t pos = startOff;
+				while (pos < last) {
+					IOByteCount segLen = 0;
+					uint64_t pa = s->memory->getPhysicalSegment(pos, &segLen, kIOMemoryMapperNone);
+					if (pa == 0 || segLen == 0) {
+						break;
+					}
+					uint64_t chunk = last - pos;
+					if (chunk > segLen) {
+						chunk = segLen;
+					}
+					lavender_gpu_flush_phys(pa, chunk);
+					pos += chunk;
 				}
 			}
 #endif

@@ -6410,6 +6410,8 @@ wlan_radio_poll(unsigned ms)
  * ========================================================================= */
 
 static bool lavender_wifi_powered = true;
+static bool lavender_wifi_attached = false;
+static bool lavender_wifi_radio_ready = false;
 static struct lavender_net_link lavender_wifi_net_link;
 static struct lavender_sta_ops lavender_wifi_sta_ops;
 
@@ -6418,7 +6420,7 @@ lavender_wifi_net_tx(mbuf_t packet, size_t length)
 {
 	uint8_t frame[LAVENDER_NET_FRAME_MAX];
 
-	if (length < 14 || length > sizeof(frame)) {
+	if (!lavender_wifi_radio_ready || length < 14 || length > sizeof(frame)) {
 		return false;
 	}
 	if (mbuf_copydata(packet, 0, length, frame) != 0) {
@@ -6446,7 +6448,7 @@ static int
 lavender_wifi_sta_power(bool on)
 {
 	lavender_wifi_powered = on;
-	if (!on && lav_wlan_joined()) {
+	if (!on && lavender_wifi_radio_ready && lav_wlan_joined()) {
 		(void)lav_wlan_leave();
 	}
 	return 0;
@@ -6457,6 +6459,9 @@ lavender_wifi_sta_scan(const struct lavender_sta_scan *what)
 {
 	if (!lavender_wifi_powered) {
 		return ENETDOWN;
+	}
+	if (!lavender_wifi_radio_ready) {
+		return 0;
 	}
 	if (what != NULL && what->ssid_length > 0 && what->ssid_length <= 32) {
 		memcpy(api_scan_ssid, what->ssid, what->ssid_length);
@@ -6498,7 +6503,7 @@ lavender_wifi_sta_join(const struct lavender_sta_join *what)
 	if (what == NULL || what->ssid_length == 0 || what->ssid_length > 32) {
 		return EINVAL;
 	}
-	if (!lavender_wifi_powered) {
+	if (!lavender_wifi_powered || !lavender_wifi_radio_ready) {
 		return ENETDOWN;
 	}
 	const uint8_t *bssid = NULL;
@@ -6519,6 +6524,9 @@ lavender_wifi_sta_join(const struct lavender_sta_join *what)
 static int
 lavender_wifi_sta_leave(void)
 {
+	if (!lavender_wifi_radio_ready) {
+		return 0;
+	}
 	return lav_wlan_leave();
 }
 
@@ -6528,6 +6536,10 @@ lavender_wifi_sta_state(struct lavender_sta_state *st)
 	bzero(st, sizeof(*st));
 	if (!lavender_wifi_powered) {
 		st->phase = LAVENDER_STA_OFF;
+		return;
+	}
+	if (!lavender_wifi_radio_ready) {
+		st->phase = LAVENDER_STA_IDLE;
 		return;
 	}
 	if (s_state == S_UP) {
@@ -6575,14 +6587,11 @@ lavender_wifi_sta_channels(struct lavender_sta_channel *channels, unsigned most)
 }
 
 static void
-lavender_wifi_on_ready(void)
+lavender_wifi_attach_iface(const uint8_t mac[6])
 {
-	uint8_t mac[6];
-
-	lav_wlan_address(mac);
-	lav_wlan_rx_hook = lavender_wifi_rx_cb;
-	lav_wlan_link_hook = lavender_wifi_link_cb;
-
+	if (lavender_wifi_attached) {
+		return;
+	}
 	bzero(&lavender_wifi_net_link, sizeof(lavender_wifi_net_link));
 	lavender_wifi_net_link.name = "wcn3990";
 	memcpy(lavender_wifi_net_link.address, mac, 6);
@@ -6603,7 +6612,36 @@ lavender_wifi_on_ready(void)
 	lavender_wifi_sta_ops.channels = lavender_wifi_sta_channels;
 	memcpy(lavender_wifi_sta_ops.address, mac, 6);
 	lavender_sta_attach(&lavender_wifi_sta_ops);
-	printf("SWEET WLAN: attached en0 + Apple80211 station (MAC %02x:%02x:%02x:%02x:%02x:%02x)\n",
+	lavender_wifi_attached = true;
+}
+
+static void
+lavender_wifi_attach_early(void)
+{
+	static const uint8_t fallback_mac[6] = { 0x02, 0x4c, 0x41, 0x56, 0x39, 0x90 };
+
+	if (lavender_wifi_attached) {
+		return;
+	}
+	lavender_wifi_attach_iface(fallback_mac);
+	printf("SWEET WLAN: early-attached en0 + Apple80211 station (waiting for WCN3990 radio)\n");
+}
+
+static void
+lavender_wifi_on_ready(void)
+{
+	uint8_t mac[6];
+
+	lav_wlan_address(mac);
+	lav_wlan_rx_hook = lavender_wifi_rx_cb;
+	lav_wlan_link_hook = lavender_wifi_link_cb;
+	if (!lavender_wifi_attached) {
+		lavender_wifi_attach_iface(mac);
+	} else {
+		memcpy(lavender_wifi_sta_ops.address, mac, 6);
+	}
+	lavender_wifi_radio_ready = true;
+	printf("SWEET WLAN: WCN3990 radio ready on en0 (MAC %02x:%02x:%02x:%02x:%02x:%02x)\n",
 	    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
@@ -6781,6 +6819,7 @@ lavender_wlan_after_modem(void)
 						if (sk != NULL && (*sk & 1u) != 0) {
 							printf("SWEET WLAN: SSR FATAL (slave-kernel %08x), dropping en0\n",
 							    *sk);
+							lavender_wifi_radio_ready = false;
 							lavender_net_link_state(false);
 							lavender_sta_lost(ENETDOWN);
 							break;
@@ -6838,6 +6877,14 @@ lavender_wlan_thread(__unused void *arg, __unused wait_result_t wr_)
 		delay_s = 300;
 	}
 	if (wlan_mode >= 2) {
+		/*
+		 * 0729: Attach en0 + IO80211Controller before wifid starts (~12 s)
+		 * so Settings -> Wi-Fi is not permanently greyed out and Control
+		 * Center does not snap the toggle off while WCN3990 boots.
+		 */
+		if (wlan_mode >= 4) {
+			lavender_wifi_attach_early();
+		}
 		/*
 		 * 0760: the RPM/AOSS does not tolerate the IPC kick before the
 		 * modem authenticates (0759 panicked at t=75 with an
