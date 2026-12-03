@@ -1,217 +1,174 @@
 # iOS 16 on the Redmi Note 7 (lavender)
 
-A non-commercial research port of **XNU 8796** (Darwin 22 / iOS 16) and the **iPhone X (D22AP) iOS 16.7.16 userland** to the **Redmi Note 7** (`lavender`, Qualcomm SDM660 / Snapdragon 660).
+A non-commercial research port of **XNU 8796** (Darwin 22 / iOS 16) and the **iPhone X (D22AP) iOS 16.7.16 userland** to the **Xiaomi Redmi Note 7 / 7S** (`lavender`, Qualcomm SDM660 / Snapdragon 660).
 
-![iOS 16 home screen on the Redmi Note 7](docs/images/home-screen.png)
+> **Status (2026-12-03, patch `0729`):** Boots to the iOS 16.7.16 lock screen, home screen, and apps with **Adreno 512 GPU acceleration** (`LavenderGPU` + Mesa Freedreno `FD512` via `sweetgl.dylib`), **SDM660 MDP5 hardware double-buffered scanout** at 60 Hz, **WCN3990 Wi-Fi** (`en0` / `Apple80211` bridge + RAM-cached TFTP firmware), **hardware QUP I2C touch**, physical buttons, **USB CDC-NCM networking** (ping, SSH, live UDP kernel log), and **50 MHz 8-bit ADMA2 eMMC**. This is an active research bring-up, not yet a daily driver (Bluetooth, audio, camera, and remaining stability/storage edge cases are in progress). No Apple binaries are distributed in this repository.
 
-> **Status (2026-12-03): boots to the iOS 16.7.16 lock screen and home screen with Adreno 512 GPU acceleration (`LavenderGPU` + `sweetgl.dylib`), SDM660 MDP5 hardware double-buffered scanout, WCN3990 Wi-Fi (`en0` / `Apple80211` bridge), touch, physical buttons, USB CDC-NCM networking, and 50 MHz 8-bit ADMA2 eMMC.** This is an active research bring-up, not yet a daily driver (Bluetooth, audio, camera, and a few remaining stability/UI rough edges are still in progress). No Apple binaries are distributed in this repository.
+Built on top of upstream SDM660/XNU bring-up work (`aLpHa-Git-69/ios-lavender`, `dipa-studio/ios-sweet`, `MakrSas/ios-topaz`, and `pcorezzola/lavender-metal`), this repository tracks the full `lavender` kernel patch series (`0001`–`0729`), CI build/packaging pipeline, and hardware bring-up.
 
-The port is built on top of [`aLpHa-Git-69/ios-lavender`](https://github.com/aLpHa-Git-69/ios-lavender) (branch `lavender`), itself derived from [`dipa-studio/ios-sweet`](https://github.com/dipa-studio/ios-sweet). This repository documents the lavender-specific bring-up, the patches that made eMMC writes reliable, and the current state of the device.
-
-## Progress
-
-| Home screen | Settings | Siri setup |
-| --- | --- | --- |
-| <img src="docs/images/home-screen.png" width="230" alt="iOS 16 home screen on the Redmi Note 7"> | <img src="docs/images/settings.jpg" width="230" alt="Settings app on the Redmi Note 7"> | <img src="docs/images/siri-setup.jpg" width="230" alt="Siri setup screen on the Redmi Note 7"> |
-| SpringBoard's grid: app icons, dock, notification badge and the App Library pill. The two widget slots are still on `Esperando…`, waiting for their first timeline. | The whole Settings list renders and scrolls. | The first-run Siri screen appears. Without a microphone or speaker, Siri itself cannot work. |
-
-<img src="docs/images/boot-self-tests.jpg" width="230" alt="Boot console with Skylight self-tests on the Redmi Note 7">
-
-Under the Apple logo and progress bar, the userland **Skylight** window server runs its software blit self-tests: `sk_copy64_8` through `sk_copy64_64x`, `sk_copy32_*`, `sk_zero_16` to `sk_zero_128` and a `memcmp` test all print `PASSED`. That is the software path that draws every frame on this port.
+---
 
 ## What works
 
-| Area | Status | Evidence / notes |
+| Area | Status | Notes |
 | --- | --- | --- |
-| XNU boot | **Works** | `xnu-8796`, `kernel.development.lavender`, Mach-O arm64 |
-| CPU bring-up | **Works** | 4× Cortex-A73 Gold, 16 KiB pages; Silver A53 cores parked (they do not support 16 KiB) |
-| GICv3 / timers | **Works** | GIC 0x17a00000/0x17b00000, virtual/physical timers |
-| eMMC (SDCC v5) | **Works** | Enumeration, HFSX root, journal replay, reads and writes; log ring flushes |
-| HFSX root in `userdata` | **Works** | `rd=emmcroot0`, read-write; no Android dual boot |
-| Framebuffer / AppleCLCD | **Works** | 1080×2340, stride 4320, SDM660 MDP5 hardware double-buffered scanout (`0727`–`0729`) with `CTL_FLUSH` vsync sync and scatter-gather GPU dcache flush |
-| `launchd` / daemons | **Works** | `launchd`, `backboardd`, `SpringBoard`, `securityd`, `keybagd`, `usermanagerd`, etc. |
-| iOS GUI | **Works** | Apple logo, progress bar and the iOS 16 lock screen |
-| Home screen | **Works** | SpringBoard grid with app icons, the dock, a notification badge and the App Library pill (`docs/images/home-screen.png`); the two widget slots stay on `Esperando…` (see the widgets row below) |
-| Settings | **Works** | The whole Settings list renders and scrolls (`docs/images/settings.jpg`) |
-| Siri setup | **UI only** | The first-run Siri screen appears (`docs/images/siri-setup.jpg`); without a microphone or speaker Siri cannot answer |
-| Skylight self-tests | **Pass** | The boot console prints the window server's software blit self-tests as `PASSED` (`docs/images/boot-self-tests.jpg`) |
-| Code signing bring-up | **Works** | `cs_enforcement_disable=1`, `unentitled_ios_sim_launch=1`, `launchd_unsecure_cache=1` |
-| Persistent kernel log | **Works** | 4 MiB `SANTONILOG1` ring on the SYSTEM partition |
-| 4 Gold cores | **Works** | `cpus=4`; `SWEET CPU: requested=4 selected=4` |
-| Panel orientation | **Works** | The lock screen and the home screen are portrait and upright, filling the 1080×2340 panel (`docs/images/lock-screen.jpg`, `docs/images/home-screen.png`) |
-| Physical buttons | **Works** | Patch `0201`: Power/Volume Up/Volume Down through the SDM660 SPMI arbiter v3, delivered to iOS HID |
-| USB network | **Works** | Patches `0200`, `0210`–`0213`: DWC3 + QUSB2 bring-up, CDC-NCM (Windows UsbNcm, macOS, Linux), `ping 192.168.7.2`, live kernel log on UDP 5140 (`sweetusb=2`; `tools/usbnet-windows.ps1`). Root SSH over the link (dropbear, `docs/SSH.md`) |
-| Touch | **Works** | Novatek NT36672A on QUP1 I2C (bit-banged): patches `0193`–`0208`, `0230`, `0231`, `0234`. Taps, icons and the swipe-up unlock work; ~249 frames per 10 s with 0 I2C errors (~14 ms per read). `0234` makes SweetHID use the real 1080×2340 panel (it assumed 2400, which shifted touches and hid the bottom edge). Kernel must be built by the CI (Xcode 15): a local Xcode 16.2 build read garbage firmware info and left touch disabled |
-| eMMC reads by ADMA2 | **Works** | Patches `0232`, `0233`, `0721`: SDCC v5 50 MHz 8-bit ADMA2 reads (HS200/mode 2 ladder), boot to lock screen ~2 min. Writes stay PIO |
-| Adreno 512 GPU (`LavenderGPU`) | **Works (active bring-up)** | Patches `0720`–`0728`: async GPU ring, 192 MiB early contiguous GPU pool, Mesa Freedreno `FD512` (`sweetgl.dylib`), `w30r` surface support |
-| Wi-Fi (WCN3990) | **In progress (`en0` attached)** | Patches `0722`–`0729`: SDM660 MSS/MODEM auth, GLINK/QRTR, RAM-cached TFTP (`WLANMDSP.MBN`), WLFW + WCN3990 SNOC radio stack, early-attached `en0` + `IO80211Controller`/`Apple80211` bridge (`sweetwlan=4 sweetmodem=3`) |
-| Battery gauge | **Partial** | Live SPMI fuel-gauge readings (`mV`, `%`, `mA`) with periodic static fallback under SPMI contention |
-| Wallpaper: Color | **Works (preview)** | The wallpaper gallery opens and shows a preview for Color (see Wallpapers below) |
+| XNU kernel boot | **Works** | `xnu-8796`, `kernel.development.lavender`, Mach-O arm64 |
+| CPU bring-up | **Works** | 4× Cortex-A73 Gold (`cpus=4`, 16 KiB pages, `sweetcpul=58`); Silver A53 cores parked (no 16 KiB page support) |
+| GICv3 / timers | **Works** | GIC `0x17a00000` / `0x17b00000`, virtual and physical 19.2 MHz timers |
+| eMMC (SDCC v5) | **Works** | 50 MHz 8-bit ADMA2 reads (`sweetemmc_mode=2`, patches `0232`, `0233`, `0721`), PIO writes with CMD13 wait (`0192`), HFSX root (`rd=emmcroot0`) |
+| Adreno 512 GPU (`LavenderGPU`) | **Works (active bring-up)** | Patches `0720`–`0728`: async GPU ring, 192 MiB early contiguous GPU pool, `lavgpu=30 lavgpuclk=160`, Mesa Freedreno `FD512` (`sweetgl.dylib`), `w30r` surface support |
+| Display / MDP5 scanout | **Works** | `AppleCLCD` 1080×2340 portrait, stride 4320, SDM660 MDP5 hardware double-buffered flips via `CTL0` (`0727`–`0729`) with `CTL_FLUSH` vsync sync, partial-rect back-buffer seeding, and scatter-gather GPU dcache flush (`sweetfb_hz=60`) |
+| iOS 16.7.16 UI | **Works** | `launchd`, `backboardd`, `SpringBoard`, lock screen, home screen, Settings, Control Center, and stock apps |
+| Touch | **Works** | Novatek NT36672A on hardware QUP1 I2C (`sweetouchi2c=1 sweetouchwait=0`, `0600`+ / `0234` 1080×2340 geometry) |
+| Physical buttons | **Works** | Power / Volume Up / Volume Down via SDM660 SPMI arbiter v3 (`0201`) |
+| USB networking | **Works** | DWC3 + QUSB2 PHY (`0200`, `0210`–`0213`), CDC-NCM (`192.168.7.2`), root SSH (Dropbear, [`docs/SSH.md`](docs/SSH.md)), live UDP 5140 kernel log |
+| Wi-Fi (WCN3990) | **In progress (`en0` attached)** | Patches `0722`–`0729`: SDM660 MSS/MODEM PIL auth (`sweetmodem=3`), RPM-SMD v0, GLINK/QRTR, RAM-cached TFTP (`WLANMDSP.MBN`), WLFW + SNOC CE/WMI/HTT stack, early-attached `en0` + `IO80211Controller`/`Apple80211` bridge (`sweetwlan=4`) |
+| Battery gauge | **Partial** | Live SPMI fuel-gauge readings (`mV`, `%`, `mA`), with periodic static fallback under SPMI contention |
+| RTC | **Partial** | PM660 RTC read (`0220`, removes the 30 s `IORTC` boot stall); CI stamps `sweetrtc=$(date +%s)` |
+| Persistent kernel log | **Works** | 4 MiB `SANTONILOG1` ring on the `SYSTEM` partition (`sweetlog=1`) |
+| Code signing bring-up | **Works** | `cs_enforcement_disable=1`, `unentitled_ios_sim_launch=1`, `launchd_unsecure_cache=1`, built-in AMFI/AKS stubs + wrap/unwrap (`0725`) |
+
+---
 
 ## What does not work yet
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| GPU / display polish | **Partial** | Adreno 512 (`LavenderGPU` + `sweetgl.dylib`) and MDP5 double-buffering (`0727`–`0729`) are live; remaining work is tuning memory pressure and edge-case compositor glitches |
-| Camera | **Missing** | Camera button and camera stack are not implemented |
-| Wi-Fi (end-to-end join) | **In progress** | WCN3990 radio stack, RAM-cached TFTP firmware load, and early `en0`/`Apple80211` attach are implemented (`0725`–`0729`); full scan/WPA2 stability is under active testing |
-| Bluetooth | **Missing** | No Bluetooth transport; `bluetoothd` respawns in a loop without hardware |
-| Audio | **Missing** | The phone uses the PM660L analog codec, the LPASS digital codec/SoundWire and the ADSP (not the WCD9335; the DTBO disables `slim_aud`). Patch `0500` is a read-only platform probe (`lavaud=1`): the ladder to sound is in [docs/AUDIO.md](docs/AUDIO.md). |
-| Wallpapers (most) | **Partial** | Only simple wallpapers (Color) render a preview; ones that need Metal such as Astronomy are very slow or fail. See Wallpapers |
-| Battery / charging UI | **Partial** | Live SPMI readings work, with occasional static fallback (`100%`, 4200 mV) under SPMI contention |
-| Home screen widgets | **Missing** | Both slots keep the `Esperando…` placeholder: the WidgetKit extension never hands over a first timeline. Not investigated yet; it sits in the same extension-hosting area as the wallpaper providers |
-| Screen colours | **To verify** | The date, clock and status bar render red/orange on the lock screen and home screen: wallpaper tint or a framebuffer colour-format issue, not checked yet |
-| RTC / date | **Partial** | Patch `0220` reads the PM660 RTC. Its raw count is not Unix time (Android keeps its own offset), so each phone needs `sweetrtcoff=` measured once in TWRP (`docs/BOOT.md`); the home-screen clock still reads `mié 4 feb 05:28` instead of the real date, so this unit's offset is still to be set |
-| `preboot` / data volume | **Partial** | `libignition` cannot find the preboot volume; the boot continues unsealed |
-| Second boot / boot time | **Works** | The second boot runs without the data migration and reaches the lock screen in ~2–3 min since the ADMA2 read path (`0233`); it was ~18–23 min with PIO reads |
+| Wi-Fi end-to-end stability | **In progress** | Early `en0` attach (`0729`) un-greys Settings → Wi-Fi and Control Center; end-to-end AP scan, WPA2-PSK join, DHCP, and SSR-free stability are under active testing |
+| Storage / VM pressure (`dyld`) | **Investigating** | Under heavy memory/I/O pressure, ADMA2 page-in contention can occasionally trigger `dyld` zero-read aborts; instrumentation and hardening are next |
+| GPU / compositor polish | **Partial** | 192 MiB contiguous GPU pool (`0728`) and MDP5 sync/seeding/dcache fixes (`0729`) resolve major OOM and tearing/ghosting bugs; edge-case memory pressure on 3 GB RAM units still needs tuning |
+| Audio | **Missing** | Uses PM660L analog codec + LPASS/SoundWire + ADSP (not WCD9335). Patch `0500` is a read-only platform probe (`lavaud=1`); see [`docs/AUDIO.md`](docs/AUDIO.md) |
+| Bluetooth | **Missing** | No SLIMbus Bluetooth transport; `bluetoothd` respawns without hardware |
+| Camera | **Missing** | Camera stack and sensors are not implemented |
+| Home screen widgets & Metal wallpapers | **Partial** | Basic Color wallpaper previews work; Metal-heavy wallpapers (Astronomy) and WidgetKit timelines remain limited |
+| `preboot` / data volume | **Partial** | `libignition` continues unsealed; `/private/var` lives on the root HFSX partition |
 
-## Performance
+---
 
-Everything on screen is drawn by the CPU: QuartzCore falls back to its software OpenGL renderer (`CA::OGL::SW`) because there is no GPU. Measured on the device (4× Cortex-A73, panel 1080×2340):
+## Performance & Graphics
 
-| Metric | Value | How |
+Rendering moved off CoreAnimation's CPU software path (`CA::OGL::SW`) onto the **Adreno 512 GPU** (`LavenderGPU` kernel driver + Mesa Freedreno `FD512` userspace library `sweetgl.dylib`) paired with **SDM660 MDP5 hardware double-buffered scanout**:
+
+| Metric | Current State | How |
 | --- | --- | --- |
-| Frames presented | median **~13 fps** over a boot, peaks of **30–34 fps** while animating | `SWEET FB: swap` lines in the live log, counted per second (patch `0215`) |
-| Panel refresh | **30 Hz** | `sweetfb_hz=30`; the framebuffer copies at most one frame every other 60 Hz vsync |
-| `backboardd` CPU | **~150–170 %** (of 400 %) on the idle lock screen | `ps` cumulative CPU time over 60 s windows; sampled with `spindump` |
-| Where the time goes | `CA::OGL::SW::scan_convert`, `image_sampler`, `tex_color_matrix_4x4_bias`, `tex_multiply_color`, `fill_round_rect` | `spindump` of `backboardd`, symbolised against the 20H392 dyld shared cache |
-| eMMC read | **~16 MB/s** (was ~465 KB/s) | ADMA2 read path, `0233` |
-| Touch | **~25 frames/s** read from the controller, 0 I2C errors | `WHYRED TOUCH: 10s frames` log line |
-| Boot to lock screen | **~2–3 min** (was ~23 min) | live log timestamps |
+| GPU pipeline | **Adreno 512 (`FD512`)** | Async GPU ring, 192 MiB early contiguous GPU pool (`0720`–`0728`), `lavgpu=30 lavgpuclk=160` |
+| Panel scanout | **60 Hz hardware double-buffered** | SDM660 MDP5 SSPP + `CTL0` `CTL_FLUSH` sync (`0727`–`0729`), `sweetfb_hz=60` |
+| eMMC reads | **~16+ MB/s** (was ~465 KB/s PIO) | SDCC v5 50 MHz 8-bit ADMA2 (`0233`, `0721`, `sweetemmc_mode=2`) |
+| Touch | **Hardware QUP1 I2C** | Native `LavenderQUPI2C` (`sweetouchi2c=1 sweetouchwait=0`) |
+| Boot to lock screen | **~2 min** (was ~23 min) | ADMA2 reads + PM660 RTC stall removal (`0220`, `0233`) |
 
-What was tried to lower the compositor load, and what it did:
-
-- Notifying the vsync to CoreAnimation at the panel rate instead of a fixed 60 Hz (`0235`): the idle lock-screen CPU stayed at ~150–170 %; not a measurable gain at idle, it only caps animations at 30 fps.
-- *Reduce Transparency* and *Reduce Motion* in Settings: no change in idle CPU (still ~149 %).
-- Freezing PosterBoard (the wallpaper process): no change, so the wallpaper is not what keeps the compositor busy. The idle lock screen still presents 7–16 frames per second; the process that drives them is not identified yet.
-
-A real fix needs a GPU path (a kernel driver for the Adreno 512 plus a Metal-compatible layer, which does not exist for iOS) or a much cheaper software compositing path. Neither is started.
-
-## Wallpapers
-
-Opening *Settings → Wallpaper → Add New Wallpaper* used to show a blank gallery and abort PosterBoard. Findings:
-
-- `lsd` could not load `/System/Library/xpc/extensions.plist` (AMFI is missing), so PlugInKit saw no extensions. The precompiled catalog was set aside so iOS scans natively, the LaunchServices databases were rebuilt once, and an extension-point definition for `com.apple.posterkit.provider` was added. `GradientPosterExtension` and `CollectionsPoster` now register and start.
-- PosterBoard then aborted in `-[PBFHomeScreenPreviewImageBuilder _imageForView:]`: it renders the preview with Metal (`MTLCreateSystemDefaultDevice()` → `newCommandQueue`) and put a nil queue into an `NSDictionary`. A small replacement for that method (`tools/posterboard-preview.m`) avoids the crash.
-- Result: the gallery opens and **Color shows a preview**. Applying it to the home and lock screens is still to be verified.
-- **Astronomy** and other wallpapers that link Metal still fail: `AegirPoster` and `CollectionsPoster` are terminated with `extension check-in timeout` and the system gets very slow. This needs a Metal device, so it is the same limit as the GPU.
+---
 
 ## Milestones
 
-- **2026-12-03 — Early Wi-Fi `en0` attach + MDP5 visual glitch fixes (`0729`).** Attached `en0` + `IO80211Controller`/`lavender_sta` before `wifid` boots so Settings → Wi-Fi is no longer permanently greyed out and Control Center toggles stay responsive; enabled `sweetwlan=4` + `sweetmodem=3` by default in `xnu.yml`. Added MDP5 `CTL_FLUSH` vsync wait before writing `backBuffer()`, front-buffer seeding on partial-rect swaps, and full scatter-gather dcache invalidation for non-contiguous GPU surfaces.
+- **2026-12-03 — Early Wi-Fi `en0` attach + MDP5 visual glitch fixes (`0729`).** Attached `en0` + `IO80211Controller`/`lavender_sta` before `wifid` boots so Settings → Wi-Fi is active and Control Center toggles stay responsive; enabled `sweetwlan=4` + `sweetmodem=3` by default in `xnu.yml`. Added MDP5 `CTL_FLUSH` vsync wait before writing `backBuffer()`, front-buffer seeding on partial-rect swaps, and scatter-gather physical segment dcache invalidation for non-contiguous GPU surfaces.
 - **2026-12-03 — RAM-cached Wi-Fi TFTP, MDP5 GPU sync & 192 MiB GPU pool (`0728`).** Pre-read `WLANMDSP.MBN` into RAM once on TFTP RRQ to eliminate the 15 s modem `elf_loader` SSR timeout, added GPU idle + dcache flush in `directPresent()`, fixed the `fSurface` alternating-frame skip, and raised the early contiguous GPU pool to 192 MiB.
-- **2026-12-02 — SDM660 MDP5 hardware double-buffered scanout & WCN3990 Wi-Fi stack (`0725`–`0727`).** Probed and locked onto ABL's live SDM660 MDP5 SSPP pipe for hardware double-buffered flips via `CTL0` (`0727`), and landed the WCN3990 SNOC radio stack + `en0`/`Apple80211` bridge + AKS wrap/unwrap (`0725`).
-- **2026-11-30 — Adreno 512 GPU pipeline & MSS/GLINK/QRTR modem bring-up (`0720`–`0724`).** Landed async GPU ring, early contiguous GPU pool, SDM660 F1+F2 modem PIL auth, RPM-SMD v0, GLINK/QRTR, and WLFW bring-up.
-- **2026-11-21 — Home screen, Settings and Siri setup on screen.** A device screenshot shows SpringBoard's home screen with app icons, the dock, a notification badge and the App Library pill; the two widget slots wait on `Esperando…`. Settings opens with its full list and the first-run Siri screen appears. The boot console shows Skylight's software blit self-tests passing before the lock screen. Evidence: `docs/images/home-screen.png`, `settings.jpg`, `siri-setup.jpg`, `boot-self-tests.jpg`.
-- **2026-11-19 — Phase 0 safety net.** Verified stock fastboot ROM, TWRP, 15 partition backups + GPT, and a complete restore path.
-- **2026-11-19 — First XNU boot.** Kernel built for `LAVENDER` in GitHub Actions; the first boot reached `launchd` but died with `CS_KILLED`.
-- **2026-11-19 — Code-signing bring-up.** The CS/RW boot arguments let `launchd`, `xpcproxy`, `cfprefsd`, `powerd`, `distnoted`, `watchdogd` and `SpringBoard` run.
-- **2026-11-19 — eMMC writes fixed.** Patch `0192` waits for DAT0 + `TRAN`/`READY_FOR_DATA` (CMD13) after every PIO write. Before it, CMD24/CMD25 timed out and the log ring stayed empty; after it, the ring flushed 100+ KiB with zero write timeouts.
-- **2026-11-21 — eMMC reads by ADMA2.** The SDCC v5 core has no SDMA, only ADMA2. Patch `0233` moves reads to ADMA2 (PIO fallback, writes stay PIO): cold reads go from ~465 KB/s to ~16 MB/s and the boot to the lock screen from ~23 min to ~2 min.
-- **2026-11-21 — Touch fixed for good.** Local kernel builds read garbage firmware info from the Novatek (`nvt fwinfo invalid`) and left touch disabled; kernels from the CI (Xcode 15) do not. `0234` makes SweetHID use the real 1080×2340 panel, so the swipe from the bottom edge now unlocks and icon taps land where they should.
-- **2026-11-21 — Wallpaper gallery opens.** Extension points and providers registered, the Metal-less preview crash worked around: Color shows a preview. Astronomy is still slow.
-- **2026-11-21 — Compositor profile.** `spindump` shows the CPU going into CoreAnimation's software renderer; `0235` aligns the vsync notification with the panel rate. No idle gain.
-- **2026-11-19 — Four Gold cores.** `cpus=4` brings up all four A73 cores; the A53 Silver cores stay parked because they cannot run 16 KiB pages.
-- **2026-11-19 — First-boot data migration.** A fresh root image needs one long `DataMigration` pass. The image now carries `com.apple.DataMigration.plist` with `LastSystemVersion = 20H392`, so subsequent boots should skip it.
-- **2026-11-19 — iOS 16 lock screen.** The device reached the iOS 16.7.16 lock screen: `Wednesday, December 31`, `4:37`, the camera shortcut and the home indicator are visible. This is the current state.
-- **2026-11-20 — USB and button drivers (host-tested).** `sweet_usb.c` and `sweet_keys.c` were compiled for lavender but never called (their only caller is the UFS path), and they used other SoCs' addresses. Patches `0200`/`0201` port them to SDM660 with addresses from the phone's DTB and start them on lavender. On the device the keys worked at once; USB needed three more fixes found with ~1-minute `sweetusbhold` boots: `0210` powers the QUSB2 PHY ABL leaves off, `0211` brings the DWC3 core up as Linux does, `0212` releases the PHY's UTMI test mux.
-- **2026-11-20 — Touch works: iOS home screen reached by touch.** The Novatek driver had been reading the controller in slow motion: on this port `delay()` never spins (the CPUs are registered with `powergate_latency` 0, so XNU blocks for every delay), and the bit-banged I2C does ~1800 delays per frame. `0230` times the bit-bang with a busy-wait: 0 I2C errors, frames in ~14 ms instead of seconds, and the setup screens, home screen and app icons respond to taps.
-- **2026-11-20 — 30 s off every boot.** Every boot stopped for exactly 30.000 s while XNU waited for an `IORTC` resource nothing publishes; that wait is also why the calendar started at 1970. `0220` skips it (as XNU does for BCM2837) and reads the PM660 RTC: eMMC and USB now come up at ~16 s instead of ~46 s.
-- **2026-11-20 — USB network on Windows.** `0213` turns the gadget into CDC-NCM: Windows 11 binds its in-box UsbNcm driver, `ping 192.168.7.2` answers (70/70, 1400-byte frames) and the kernel console streams live to the PC. No more TWRP round-trips to read a log.
+- **2026-12-02 — SDM660 MDP5 hardware double-buffered scanout & WCN3990 Wi-Fi stack (`0725`–`0727`).** Probed and locked onto ABL's live SDM660 MDP5 SSPP pipe for hardware double-buffered flips via `CTL0` (`0727`), and landed the WCN3990 SNOC radio stack + `en0`/`Apple80211` bridge + AKS wrap/unwrap + `w30r` surfaces (`0725`).
+- **2026-11-30 — Adreno 512 GPU pipeline & MSS/GLINK/QRTR modem bring-up (`0720`–`0724`).** Landed async GPU ring, early contiguous GPU pool, eMMC HS200/mode 2 ladder, SDM660 F1+F2 modem PIL auth, RPM-SMD v0, GLINK/QRTR, and WLFW bring-up.
+- **2026-11-21 — ADMA2 eMMC reads, touch geometry & SpringBoard home screen (`0232`–`0235`).** Moved SDCC v5 reads to ADMA2 (~23 min → ~2 min boot), fixed `SweetHID` 1080×2340 panel geometry, and brought up SpringBoard and Settings.
+- **2026-11-20 — USB CDC-NCM networking, buttons & PM660 RTC (`0200`–`0220`).** Ported DWC3/QUSB2 PHY and SPMI buttons to SDM660, added CDC-NCM networking + UDP console streaming, and removed the 30 s `IORTC` boot stall.
+- **2026-11-19 — First XNU boot, eMMC writes & lock screen (`0142`–`0192`).** Brought up 4× Cortex-A73 Gold cores, fixed SDCC v5 PIO writes with CMD13 wait (`0192`), and reached the iOS 16.7.16 lock screen.
+
+---
 
 ## Hardware
 
-| | Redmi Note 7 (`lavender`) |
+| | Redmi Note 7 / 7S (`lavender`) |
 | --- | --- |
 | SoC | Qualcomm SDM660 / Snapdragon 660 |
-| CPU | 4× Cortex-A73 Gold + 4× Cortex-A53 Silver |
-| Page size | 16 KiB on Gold only; Silver parked |
-| RAM / storage | 4 GB / 64 GB eMMC 5.1 |
+| CPU | 4× Cortex-A73 Gold + 4× Cortex-A53 Silver (16 KiB pages on Gold only; Silver parked) |
+| RAM / storage | 3 GB or 4 GB RAM / 32 GB or 64 GB eMMC 5.1 |
 | eMMC controller | Qualcomm SDCC v5 at `0x0c0c4000`, GIC SPI 110 |
-| Display | 1080×2340, stride 4320, framebuffer `0x9d400000` |
-| Touch | Novatek NT36672 (QUP1 I2C, `0x62`); Synaptics is the alternative panel |
+| Display | 1080×2340, stride 4320, SDM660 MDSS/MDP5 (`0x0c901000`), ABL framebuffer `0x9d400000` |
+| GPU | Qualcomm Adreno 512 (`LavenderGPU` + `sweetgl.dylib` / Mesa Freedreno `FD512`) |
+| Wi-Fi | Qualcomm WCN3990 (SNOC) + SDM660 MSS/QDSP6 modem |
+| Touch | Novatek NT36672A (QUP1 I2C, `0x62`); Synaptics is the alternative panel |
 | PMIC | PM660 / PM660L |
-| GPU | Adreno 512 (no iOS driver) |
-| Bootloader | Unlocked Xiaomi ABL; `fastboot boot` is stubbed on this unit |
+| Bootloader | Unlocked Xiaomi ABL (`fastboot boot` is stubbed on stock ABL) |
 
-See [`docs/HARDWARE.md`](docs/HARDWARE.md) for the full audit and constraints.
+See [`docs/HARDWARE.md`](docs/HARDWARE.md) for the full hardware map and constraints.
+
+---
 
 ## How it boots
 
 ```
 Xiaomi ABL
-  -> shim in the recovery partition (Power + Volume Up)
-  -> XNU kernel + ADT + boot arguments
+  -> boot/recovery shim (iosboot.img)
+  -> XNU 8796 kernel + ADT + boot arguments
   -> HFSX root from userdata (rd=emmcroot0)
-  -> launchd -> mount-phase-1/2 -> backboardd -> SpringBoard
-  -> iOS 16 lock screen
+  -> launchd -> mount-phase-1/2 -> backboardd (LavenderGPU + sweetgl) -> SpringBoard
+  -> iOS 16.7.16 lock screen & home screen
 ```
 
-The shim is flashed to `recovery`; `fastboot boot` is stubbed by this ABL. `fastboot reboot recovery` boots Android and MIUI restores the stock recovery, so the working sequence is: flash the shim, power off, then **Power + Volume Up**.
-
-The current boot arguments include:
+Default boot arguments generated by `.github/workflows/xnu.yml`:
 
 ```
 rd=emmcroot0 emmcrw=1 rootrw=1
 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1
-sweetlog=1 sweetfb_noconsole=1 sweetfb_stayon=1 sweetfb_hz=30
 wdt=-1 wdt_test=no_user_checkin cpus=4
+lavenderrpm=0 lavenderqup=0 lavgpu=30 lavgpudelay=3 lavgpuclk=160
+sweetcpul=58 sweetemmc_mode=2 sweetfb_hz=60 sweetouchi2c=1 sweetouchwait=0
+sweetlog=1 cs_debug=2 sweetwlan=4 sweetwlandelay=6 sweetmodem=3 sweetmodemdelay=20
 ```
 
-See [`docs/BOOT.md`](docs/BOOT.md) for the full chain and the log-pull procedure.
+Optional overrides can be passed via the `extra_boot_args` workflow input (e.g. `sweetfb_mdp=0` to force single-buffer scanout). See [`docs/BOOT.md`](docs/BOOT.md) for flashing and log-capture details.
+
+---
 
 ## Build
 
-The repository does not contain Apple binaries, the IPSW, the 16 GiB root image or the stock ROM. You need to provide those yourself.
+This repository contains everything needed to build the `lavender` XNU kernel and boot shim. Apple's XNU source is fetched from Apple's open-source release at build time; Apple binaries (IPSW, ADT, root filesystem) are never included.
 
-1. **Kernel**: push a change to `xnu/patches/` (or run the workflow manually) and `.github/workflows/xnu.yml` builds `kernel.development.lavender` on `macos-15`.
-2. **Shim**: `tools/build-shim.sh <kernel>` packs the kernel, ADT and boot arguments into an Android boot image.
-3. **Root image** — extract `OS.dmg`, `SystemOS.dmg` and `AppOS.dmg` from the iPhone X 16.7.16 IPSW and build the HFSX image with `bergamota/tools/mkiosroot-macos.sh` plus `sweet-root-tweaks.py`.
-4. **Flash** — `fastboot -S 512M flash userdata ios16-root.simg`, then `fastboot flash recovery shim-boot.img`, then Power + Volume Up.
+1. **Kernel & boot image (`iosboot.img`)**: Run [`.github/workflows/xnu.yml`](.github/workflows/xnu.yml) via `workflow_dispatch` (or push to `xnu/patches/`). It runs host tests + unified-diff validation, builds `kernel.development.lavender` on `macos-15-intel`, and packs `iosboot.img` / `iosboot-quiet.img` (checking the 7,340,032-byte ABL size limit).
+2. **Package-only repack**: Supply `kernel_source_run_id` (and optionally `extra_boot_args`) to repack a new boot image in ~1 minute without recompiling XNU.
+3. **Root filesystem**: Extract `OS.dmg`, `SystemOS.dmg`, and `AppOS.dmg` from the iPhone X (`D22AP`) iOS 16.7.16 IPSW and build the HFSX image (`22208 MiB` fits 32 GB `lavender` `userdata`).
+4. **Flash**: Flash the root image to `userdata` and `iosboot.img` to `boot` / `recovery` (via fastboot or OrangeFox/TWRP `dd`).
 
-The exact commands, hashes and caveats are in [`docs/BUILD.md`](docs/BUILD.md).
+See [`docs/BUILD.md`](docs/BUILD.md) for full commands and caveats.
+
+---
 
 ## Repository layout
 
 ```
-README.md                 this file
-README.es.md              Spanish summary
-docs/                     hardware, build, boot, audio, achievements, roadmap, legal
-  images/                 lock screen, home screen, Settings, Siri setup and boot self-tests
-xnu/patches/              the complete XNU patch series (0001-0192 base, 0200+ lavender)
-shim/                     the boot shim (Android boot image -> XNU)
-resources/lavender_dtb.bin the board DTB the ABL accepts
-drivers/                  generated mirrors of the main drivers (read-only views of the patches)
-tools/                    shim/ADT/payload builders, log pull/decoder, root and DataMigration helpers
-tests/                    patch checks and host tests; tests/host/ runs the USB/keys drivers on simulated registers
-.github/workflows/xnu.yml kernel CI
+README.md                   this file
+README.es.md                Spanish summary
+docs/                       hardware, build, boot, audio, wifi, achievements, roadmap, legal
+xnu/patches/                full XNU patch series (0001-0192 base, 0200-0729 lavender)
+  support/                  native IOKit drivers staged post-patch (LavenderQUPI2C, LavenderRPMGLINK)
+shim/                       boot shim (Android boot image -> XNU)
+resources/lavender_dtb.bin  board DTB accepted by ABL
+drivers/                    synced source mirrors of key lavender drivers (display, gpu, wifi, storage, touch, power)
+tools/                      shim/ADT/payload builders, log pull/decoder, root helpers
+tests/                      patch validation and host tests (SDHCI mock, GPT, log ring, USB/keys)
+.github/workflows/xnu.yml   kernel, shim, and userdata CI
 ```
 
-The repository holds everything needed to build the lavender kernel and shim. Apple's XNU source comes from Apple's open-source release at build time. Apple binaries (IPSW, ADT, root image) are never included.
-
-The audio bring-up (the PM660L/LPASS/ADSP chain, patches `0500`+) and its current status are in [`docs/AUDIO.md`](docs/AUDIO.md).
-
-## Companion repository: lavender-metal
-
-The GPU work lives in its own repository, [pcorezzola/lavender-metal](https://github.com/pcorezzola/lavender-metal): 
-the Adreno 512 (A5xx) bring-up notes, the host-side register layer and PM4 builder with a fake command processor, and the 
-plan towards a Metal-compatible layer. The kernel driver itself is shipped here, as patches `0236`-`0243`, `0249`-`0253` 
-and `0300`+ in `xnu/patches/` (source mirror in `drivers/gpu/lavender_gpu.c`), and is enabled with the `lavgpu=N` boot-arg. 
-GPU patches use the number range 0300-0399.
+---
 
 ## Credits
 
-- [`aLpHa-Git-69/ios-lavender`](https://github.com/aLpHa-Git-69/ios-lavender) — the lavender/whyred XNU tree, eMMC driver, shim and notes. This port would not exist without it.
+- [`aLpHa-Git-69/ios-lavender`](https://github.com/aLpHa-Git-69/ios-lavender) — foundational lavender/whyred XNU tree, eMMC driver, shim, and bring-up notes.
 - [`dipa-studio/ios-sweet`](https://github.com/dipa-studio/ios-sweet) — upstream tooling and bring-up methodology.
-- [`ry-diffusion/bergamota`](https://github.com/ry-diffusion/bergamota) — `mkiosroot-macos.sh`, shim ideas and the Poco F1 port.
-- [`MakrSas/ios-topaz`](https://github.com/MakrSas/ios-topaz) — reference for the A73/A53 topology, Wi-Fi and GPU work.
-- [`oosexgang/hakios-xnu-kernel`](https://github.com/oosexgang/hakios-xnu-kernel) — methodology reference for XNU-on-Android.
-- Apple's open-source XNU (`xnu-8796`) and the iOS 16.7.16 userland, which are **not** redistributed here.
+- [`MakrSas/ios-topaz`](https://github.com/MakrSas/ios-topaz) — reference for A73/A53 topology, MDP scanout, Wi-Fi, and GPU architecture.
+- [`pcorezzola/lavender-metal`](https://github.com/pcorezzola/lavender-metal) — Adreno 512 (A5xx) register/PM4 bring-up references.
+- [`ry-diffusion/bergamota`](https://github.com/ry-diffusion/bergamota) — `mkiosroot-macos.sh` and shim ideas.
+- [`oosexgang/hakios-xnu-kernel`](https://github.com/oosexgang/hakios-xnu-kernel) — XNU-on-Android methodology reference.
+- Apple's open-source XNU (`xnu-8796`) and the iOS 16.7.16 userland (**not** redistributed here).
+
+---
 
 ## Legal
 
-This is a research project. XNU is open source under the Apple Public Source License; the iOS userland, IPSW, device trees and other Apple binaries are **not** distributed in this repository. Downloading and using Apple firmware may be subject to Apple's EULA and local law. Do not use this project with personal data, an Apple ID, or as a daily driver. See [`docs/LEGAL.md`](docs/LEGAL.md).
+This is a non-commercial research project. XNU is open source under the Apple Public Source License; the iOS userland, IPSW, device trees, and other Apple binaries are **not** distributed in this repository. Downloading and using Apple firmware may be subject to Apple's EULA and local law. Do not use this project with personal data or an Apple ID. See [`docs/LEGAL.md`](docs/LEGAL.md).
+
+---
 
 ## Contributing
 
-The most useful next steps are faster touch (hardware QUP I2C instead of bit-bang), the boot time (~18 min to the lock screen) and the system-wide `delay()` issue (CPU `powergate_latency` 0). If you have a lavender unit and can test, open an issue with the boot log and the exact panel/touch variant.
+Current high-priority targets:
+- End-to-end WCN3990 Wi-Fi scan/WPA2-PSK join and modem SSR stability (`0725`–`0729`).
+- Instrumenting and fixing the SDHCI ADMA2 read-path contention behind occasional `dyld` zero-read aborts under memory pressure.
+- Audio bring-up (PM660L + LPASS/SoundWire + ADSP, see [`docs/AUDIO.md`](docs/AUDIO.md)).
+- Device screenshots from `lavender` running `0729`+ to replace the removed upstream gallery.
