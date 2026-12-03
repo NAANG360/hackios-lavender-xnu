@@ -4,7 +4,7 @@ A non-commercial research port of **XNU 8796** (Darwin 22 / iOS 16) and the **iP
 
 ![iOS 16 home screen on the Redmi Note 7](docs/images/home-screen.png)
 
-> **Status: boots to the iOS 16.7.16 lock screen and home screen in ~2–3 minutes.** This is an experimental bring-up, not a daily driver. The home screen renders icons, the dock and badges, Settings opens and the first-run Siri screen appears; touch (taps and swipes), physical buttons, USB networking (CDC-NCM: ping, SSH and a live kernel log from Windows) and fast eMMC reads (ADMA2) work on the device. The GPU, Wi-Fi, Bluetooth, audio, camera and a real battery gauge do not: rendering is done in software on the CPU. No Apple binaries are distributed in this repository.
+> **Status (2026-12-03): boots to the iOS 16.7.16 lock screen and home screen with Adreno 512 GPU acceleration (`LavenderGPU` + `sweetgl.dylib`), SDM660 MDP5 hardware double-buffered scanout, WCN3990 Wi-Fi (`en0` / `Apple80211` bridge), touch, physical buttons, USB CDC-NCM networking, and 50 MHz 8-bit ADMA2 eMMC.** This is an active research bring-up, not yet a daily driver (Bluetooth, audio, camera, and a few remaining stability/UI rough edges are still in progress). No Apple binaries are distributed in this repository.
 
 The port is built on top of [`aLpHa-Git-69/ios-lavender`](https://github.com/aLpHa-Git-69/ios-lavender) (branch `lavender`), itself derived from [`dipa-studio/ios-sweet`](https://github.com/dipa-studio/ios-sweet). This repository documents the lavender-specific bring-up, the patches that made eMMC writes reliable, and the current state of the device.
 
@@ -28,7 +28,7 @@ Under the Apple logo and progress bar, the userland **Skylight** window server r
 | GICv3 / timers | **Works** | GIC 0x17a00000/0x17b00000, virtual/physical timers |
 | eMMC (SDCC v5) | **Works** | Enumeration, HFSX root, journal replay, reads and writes; log ring flushes |
 | HFSX root in `userdata` | **Works** | `rd=emmcroot0`, read-write; no Android dual boot |
-| Framebuffer / AppleCLCD | **Works** | 1080×2340, stride 4320, software composition via IOSurface |
+| Framebuffer / AppleCLCD | **Works** | 1080×2340, stride 4320, SDM660 MDP5 hardware double-buffered scanout (`0727`–`0729`) with `CTL_FLUSH` vsync sync and scatter-gather GPU dcache flush |
 | `launchd` / daemons | **Works** | `launchd`, `backboardd`, `SpringBoard`, `securityd`, `keybagd`, `usermanagerd`, etc. |
 | iOS GUI | **Works** | Apple logo, progress bar and the iOS 16 lock screen |
 | Home screen | **Works** | SpringBoard grid with app icons, the dock, a notification badge and the App Library pill (`docs/images/home-screen.png`); the two widget slots stay on `Esperando…` (see the widgets row below) |
@@ -42,20 +42,23 @@ Under the Apple logo and progress bar, the userland **Skylight** window server r
 | Physical buttons | **Works** | Patch `0201`: Power/Volume Up/Volume Down through the SDM660 SPMI arbiter v3, delivered to iOS HID |
 | USB network | **Works** | Patches `0200`, `0210`–`0213`: DWC3 + QUSB2 bring-up, CDC-NCM (Windows UsbNcm, macOS, Linux), `ping 192.168.7.2`, live kernel log on UDP 5140 (`sweetusb=2`; `tools/usbnet-windows.ps1`). Root SSH over the link (dropbear, `docs/SSH.md`) |
 | Touch | **Works** | Novatek NT36672A on QUP1 I2C (bit-banged): patches `0193`–`0208`, `0230`, `0231`, `0234`. Taps, icons and the swipe-up unlock work; ~249 frames per 10 s with 0 I2C errors (~14 ms per read). `0234` makes SweetHID use the real 1080×2340 panel (it assumed 2400, which shifted touches and hid the bottom edge). Kernel must be built by the CI (Xcode 15): a local Xcode 16.2 build read garbage firmware info and left touch disabled |
-| eMMC reads by ADMA2 | **Works** | Patches `0232`, `0233`: the SDCC v5 core has no SDMA, only ADMA2. Cold reads ~465 KB/s → ~16 MB/s, boot to the lock screen ~23 min → ~2–3 min. Writes stay PIO |
+| eMMC reads by ADMA2 | **Works** | Patches `0232`, `0233`, `0721`: SDCC v5 50 MHz 8-bit ADMA2 reads (HS200/mode 2 ladder), boot to lock screen ~2 min. Writes stay PIO |
+| Adreno 512 GPU (`LavenderGPU`) | **Works (active bring-up)** | Patches `0720`–`0728`: async GPU ring, 192 MiB early contiguous GPU pool, Mesa Freedreno `FD512` (`sweetgl.dylib`), `w30r` surface support |
+| Wi-Fi (WCN3990) | **In progress (`en0` attached)** | Patches `0722`–`0729`: SDM660 MSS/MODEM auth, GLINK/QRTR, RAM-cached TFTP (`WLANMDSP.MBN`), WLFW + WCN3990 SNOC radio stack, early-attached `en0` + `IO80211Controller`/`Apple80211` bridge (`sweetwlan=4 sweetmodem=3`) |
+| Battery gauge | **Partial** | Live SPMI fuel-gauge readings (`mV`, `%`, `mA`) with periodic static fallback under SPMI contention |
 | Wallpaper: Color | **Works (preview)** | The wallpaper gallery opens and shows a preview for Color (see Wallpapers below) |
 
 ## What does not work yet
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| GPU acceleration | **Missing** | Adreno 512 has no driver and there is no Metal device (`MTLCreateSystemDefaultDevice()` returns nil). An empty `IOAcceleratorES` keeps QuartzCore from waiting; everything is drawn by CoreAnimation's software renderer (`CA::OGL::SW`), see Performance |
+| GPU / display polish | **Partial** | Adreno 512 (`LavenderGPU` + `sweetgl.dylib`) and MDP5 double-buffering (`0727`–`0729`) are live; remaining work is tuning memory pressure and edge-case compositor glitches |
 | Camera | **Missing** | Camera button and camera stack are not implemented |
-| Wi-Fi | **Missing** | No Wi-Fi driver or firmware for the WCN3990 radio; the network is USB only |
+| Wi-Fi (end-to-end join) | **In progress** | WCN3990 radio stack, RAM-cached TFTP firmware load, and early `en0`/`Apple80211` attach are implemented (`0725`–`0729`); full scan/WPA2 stability is under active testing |
 | Bluetooth | **Missing** | No Bluetooth transport; `bluetoothd` respawns in a loop without hardware |
 | Audio | **Missing** | The phone uses the PM660L analog codec, the LPASS digital codec/SoundWire and the ADSP (not the WCD9335; the DTBO disables `slim_aud`). Patch `0500` is a read-only platform probe (`lavaud=1`): the ladder to sound is in [docs/AUDIO.md](docs/AUDIO.md). |
 | Wallpapers (most) | **Partial** | Only simple wallpapers (Color) render a preview; ones that need Metal such as Astronomy are very slow or fail. See Wallpapers |
-| Battery / charging UI | **Partial** | Static battery fallback (`100%`, 4200 mV); no gauge driver |
+| Battery / charging UI | **Partial** | Live SPMI readings work, with occasional static fallback (`100%`, 4200 mV) under SPMI contention |
 | Home screen widgets | **Missing** | Both slots keep the `Esperando…` placeholder: the WidgetKit extension never hands over a first timeline. Not investigated yet; it sits in the same extension-hosting area as the wallpaper providers |
 | Screen colours | **To verify** | The date, clock and status bar render red/orange on the lock screen and home screen: wallpaper tint or a framebuffer colour-format issue, not checked yet |
 | RTC / date | **Partial** | Patch `0220` reads the PM660 RTC. Its raw count is not Unix time (Android keeps its own offset), so each phone needs `sweetrtcoff=` measured once in TWRP (`docs/BOOT.md`); the home-screen clock still reads `mié 4 feb 05:28` instead of the real date, so this unit's offset is still to be set |
@@ -95,6 +98,10 @@ Opening *Settings → Wallpaper → Add New Wallpaper* used to show a blank gall
 
 ## Milestones
 
+- **2026-12-03 — Early Wi-Fi `en0` attach + MDP5 visual glitch fixes (`0729`).** Attached `en0` + `IO80211Controller`/`lavender_sta` before `wifid` boots so Settings → Wi-Fi is no longer permanently greyed out and Control Center toggles stay responsive; enabled `sweetwlan=4` + `sweetmodem=3` by default in `xnu.yml`. Added MDP5 `CTL_FLUSH` vsync wait before writing `backBuffer()`, front-buffer seeding on partial-rect swaps, and full scatter-gather dcache invalidation for non-contiguous GPU surfaces.
+- **2026-12-03 — RAM-cached Wi-Fi TFTP, MDP5 GPU sync & 192 MiB GPU pool (`0728`).** Pre-read `WLANMDSP.MBN` into RAM once on TFTP RRQ to eliminate the 15 s modem `elf_loader` SSR timeout, added GPU idle + dcache flush in `directPresent()`, fixed the `fSurface` alternating-frame skip, and raised the early contiguous GPU pool to 192 MiB.
+- **2026-12-02 — SDM660 MDP5 hardware double-buffered scanout & WCN3990 Wi-Fi stack (`0725`–`0727`).** Probed and locked onto ABL's live SDM660 MDP5 SSPP pipe for hardware double-buffered flips via `CTL0` (`0727`), and landed the WCN3990 SNOC radio stack + `en0`/`Apple80211` bridge + AKS wrap/unwrap (`0725`).
+- **2026-11-30 — Adreno 512 GPU pipeline & MSS/GLINK/QRTR modem bring-up (`0720`–`0724`).** Landed async GPU ring, early contiguous GPU pool, SDM660 F1+F2 modem PIL auth, RPM-SMD v0, GLINK/QRTR, and WLFW bring-up.
 - **2026-11-21 — Home screen, Settings and Siri setup on screen.** A device screenshot shows SpringBoard's home screen with app icons, the dock, a notification badge and the App Library pill; the two widget slots wait on `Esperando…`. Settings opens with its full list and the first-run Siri screen appears. The boot console shows Skylight's software blit self-tests passing before the lock screen. Evidence: `docs/images/home-screen.png`, `settings.jpg`, `siri-setup.jpg`, `boot-self-tests.jpg`.
 - **2026-11-19 — Phase 0 safety net.** Verified stock fastboot ROM, TWRP, 15 partition backups + GPT, and a complete restore path.
 - **2026-11-19 — First XNU boot.** Kernel built for `LAVENDER` in GitHub Actions; the first boot reached `launchd` but died with `CS_KILLED`.

@@ -1,6 +1,6 @@
 # What works / what does not
 
-This is the honest state of the lavender port as of **2026-11-21**. The device boots to the iOS 16.7.16 lock screen and home screen, opens Settings and shows the first-run Siri screen; it is not a usable phone.
+This is the honest state of the lavender port as of **2026-12-03** (through patch `0729`). The device boots to iOS 16.7.16 with Adreno 512 GPU acceleration (`LavenderGPU` + `sweetgl.dylib`), SDM660 MDP5 hardware double-buffered scanout, and the WCN3990 Wi-Fi + `en0`/`Apple80211` stack; it is still an active research bring-up, not a daily driver.
 
 ## Works
 
@@ -14,7 +14,7 @@ This is the honest state of the lavender port as of **2026-11-21**. The device b
 | eMMC reads | Works | PIO/SDMA, LBA0 MBR check, HFSX mount |
 | eMMC writes | Works | CMD24/CMD25, journal replay, log ring; no CMD24/25 timeouts after patch 0192 |
 | HFSX root | Works | `rd=emmcroot0`, read-write, `/System`, `/private/var`, `/var` symlink |
-| Framebuffer | Works | AppleCLCD 1080×2340, stride 4320, `0x9d400000` |
+| Framebuffer / MDP5 | Works | AppleCLCD 1080×2340, stride 4320, SDM660 MDP5 hardware double-buffered scanout (`0727`–`0729`) with `CTL_FLUSH` vsync wait, partial-rect back-buffer seeding, and scatter-gather GPU dcache flush |
 | IOSurface / software composition | Works | `SWEET SURF` surfaces, `SWEET FB` swaps |
 | `launchd` | Works | PID 1, `mount-phase-1/2`, `Early boot complete` |
 | `backboardd` | Works | IOKit matches, surfaces, display on, swaps |
@@ -40,13 +40,13 @@ This is the honest state of the lavender port as of **2026-11-21**. The device b
 | Subsystem | Status | Why / next step |
 | --- | --- | --- |
 | Camera button | N/A | Lavender has no camera key; the DTB `camera_*` entries are reference-board leftovers |
-| GPU acceleration | Missing | Adreno 512 has no driver; empty `IOAcceleratorES` keeps QuartzCore from waiting 30 s; rendering is software |
+| GPU acceleration (Adreno 512) | Works (active bring-up) | `LavenderGPU` + Mesa Freedreno `FD512` (`sweetgl.dylib`), async GPU ring, 192 MiB early contiguous GPU pool (`0720`–`0728`). Remaining work: memory pressure & edge-case rendering polish |
 | PosterBoard / wallpaper | Color preview works | Native catalog scan, explicit private extension-point registration and a CPU preview fallback brought up the gallery. Applying a Color wallpaper is still unverified. Astronomy and Collections hit extension check-in timeouts. See [Troubleshooting](TROUBLESHOOTING.md#add-new-wallpaper-is-empty-or-stays-on-a-loader) |
 | Camera | Missing | Camera stack and button are not implemented |
-| Wi-Fi | Missing | No WCN3990 firmware/driver |
+| Wi-Fi (WCN3990) | In progress | SDM660 MSS/MODEM auth, GLINK/QRTR, RAM-cached TFTP (`WLANMDSP.MBN`), WCN3990 SNOC radio stack, and early-attached `en0`/`IO80211Controller` (`0722`–`0729`, `sweetwlan=4 sweetmodem=3`). End-to-end scan/join stability under test |
 | Bluetooth | Missing | `bluetoothd` respawns without hardware |
 | Audio | Missing | The phone uses the PM660L analog codec + LPASS digital codec/SoundWire and the ADSP, not the WCD9335: the DTBO disables `slim_aud`. Patch `0500` is a read-only platform probe (`lavaud=1`); no sound yet. See [Audio](AUDIO.md). |
-| Battery gauge | Missing | Static fallback only |
+| Battery gauge | Partial | Live SPMI fuel-gauge readings (`mV`, `%`, `mA`), with periodic static fallback (`100%`, 4200 mV) under SPMI contention |
 | Home screen widgets | Missing | Both slots stay on `Esperando…`: the WidgetKit extension never delivers a first timeline |
 | Screen colours | To verify | Date, clock and status bar render red/orange on the lock screen and on the home screen: wallpaper tint or framebuffer colour format, not checked |
 | RTC | Partial | Patch `0220` reads the PM660 RTC and removes the 30 s `IORTC` wait. Its raw count is not Unix time: each unit needs `sweetrtcoff=` measured once in TWRP, and the home-screen clock still shows `mié 4 feb 05:28` |
