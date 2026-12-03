@@ -854,7 +854,7 @@ lavender_modem_fw_read(const char *name, uint32_t off, void *dst, uint32_t len)
 
 #define PART_MAX        4
 #define PART_MAX_SIZE   (16u << 20)
-#define PART_CHUNK      (512u << 10)
+#define PART_CHUNK      65536u          /* 64 KiB (4-page) DMA bounce chunk */
 #define RMTFS_BUF_SIZE  0x300000u       /* 3 MiB, like qcom,rmtfs_sharedmem */
 
 struct part_copy {
@@ -866,9 +866,27 @@ struct part_copy {
 };
 
 static struct part_copy g_parts[PART_MAX];
+static uint8_t *g_part_bounce;
 static vm_offset_t g_rmtfs_va;
 static uint32_t g_rmtfs_pa;
 static boolean_t g_rmtfs_ready;
+
+static uint8_t *
+part_bounce_get(void)
+{
+	if (g_part_bounce == NULL) {
+		vm_offset_t va = 0;
+
+		if (kmem_alloc_contig(kernel_map, &va, PART_CHUNK,
+		    PAGE_MASK, 0xff000, 0, KMA_DATA | KMA_ZERO,
+		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || va == 0) {
+			printf("SWEET MODEM: rmtfs 64K DMA bounce alloc failed\n");
+			return NULL;
+		}
+		g_part_bounce = (uint8_t *)va;
+	}
+	return g_part_bounce;
+}
 
 static uint64_t
 le64(const uint8_t *p)
@@ -938,6 +956,7 @@ lavender_modem_part_prepare(const char *name, uint32_t *size)
 {
 	struct part_copy *p = NULL;
 	uint64_t lba, sectors, bytes, off;
+	uint8_t *dma_bounce;
 	int err;
 
 	for (unsigned i = 0; i < PART_MAX; i++) {
@@ -964,9 +983,13 @@ lavender_modem_part_prepare(const char *name, uint32_t *size)
 		    (unsigned long long)bytes);
 		return EFBIG;
 	}
-	if (kmem_alloc_contig(kernel_map, (vm_offset_t *)&p->buf,
-	    (vm_size_t)bytes, PAGE_MASK, 0xff000, 0, KMA_DATA | KMA_ZERO,
-	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	dma_bounce = part_bounce_get();
+	if (dma_bounce == NULL) {
+		return ENOMEM;
+	}
+	if (kmem_alloc(kernel_map, (vm_offset_t *)&p->buf,
+	    (vm_size_t)bytes, KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_OSFMK) != KERN_SUCCESS) {
 		printf("SWEET MODEM: rmtfs partition %s: no %llu bytes\n", name,
 		    (unsigned long long)bytes);
 		p->buf = NULL;
@@ -976,7 +999,7 @@ lavender_modem_part_prepare(const char *name, uint32_t *size)
 		uint32_t n = (uint32_t)MIN((uint64_t)PART_CHUNK, bytes - off);
 
 		err = emmc_read(lba + off / SECTOR_SIZE, n / SECTOR_SIZE,
-		    p->buf + off);
+		    dma_bounce);
 		if (err) {
 			printf("SWEET MODEM: rmtfs %s read failed %d at %llu\n",
 			    name, err, (unsigned long long)off);
@@ -985,6 +1008,7 @@ lavender_modem_part_prepare(const char *name, uint32_t *size)
 			p->buf = NULL;
 			return err;
 		}
+		memcpy((uint8_t *)p->buf + off, dma_bounce, n);
 	}
 	p->used = TRUE;
 	p->lba = lba;
@@ -1100,6 +1124,7 @@ lavender_modem_rmtfs_buf(uint64_t *pa, uint32_t *size)
 		g_rmtfs_ready = TRUE;
 		printf("SWEET MODEM: rmtfs buffer %08x+%x ready\n", pa32,
 		    RMTFS_BUF_SIZE);
+		(void)part_bounce_get();
 	}
 	*pa = g_rmtfs_pa;
 	*size = RMTFS_BUF_SIZE;

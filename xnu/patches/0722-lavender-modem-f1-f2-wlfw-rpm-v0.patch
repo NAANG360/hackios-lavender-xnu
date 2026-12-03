@@ -207,7 +207,7 @@ index c1a50bd..9ef1574 100644
  /* --- modem FAT16 ---------------------------------------------------------- */
  
  static inline uint16_t
-@@ -687,13 +789,353 @@ fat_read_to_buf(const char *name, void *dst, uint32_t max, uint32_t *out)
+@@ -687,13 +789,378 @@ fat_read_to_buf(const char *name, void *dst, uint32_t max, uint32_t *out)
  	return 0;
  }
  
@@ -277,7 +277,7 @@ index c1a50bd..9ef1574 100644
 +
 +#define PART_MAX        4
 +#define PART_MAX_SIZE   (16u << 20)
-+#define PART_CHUNK      (512u << 10)
++#define PART_CHUNK      65536u          /* 64 KiB (4-page) DMA bounce chunk */
 +#define RMTFS_BUF_SIZE  0x300000u       /* 3 MiB, like qcom,rmtfs_sharedmem */
 +
 +struct part_copy {
@@ -289,9 +289,27 @@ index c1a50bd..9ef1574 100644
 +};
 +
 +static struct part_copy g_parts[PART_MAX];
++static uint8_t *g_part_bounce;
 +static vm_offset_t g_rmtfs_va;
 +static uint32_t g_rmtfs_pa;
 +static boolean_t g_rmtfs_ready;
++
++static uint8_t *
++part_bounce_get(void)
++{
++	if (g_part_bounce == NULL) {
++		vm_offset_t va = 0;
++
++		if (kmem_alloc_contig(kernel_map, &va, PART_CHUNK,
++		    PAGE_MASK, 0xff000, 0, KMA_DATA | KMA_ZERO,
++		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || va == 0) {
++			printf("SWEET MODEM: rmtfs 64K DMA bounce alloc failed\n");
++			return NULL;
++		}
++		g_part_bounce = (uint8_t *)va;
++	}
++	return g_part_bounce;
++}
 +
 +static uint64_t
 +le64(const uint8_t *p)
@@ -363,6 +381,7 @@ index c1a50bd..9ef1574 100644
 +{
 +	struct part_copy *p = NULL;
 +	uint64_t lba, sectors, bytes, off;
++	uint8_t *dma_bounce;
  	int err;
  
 +	for (unsigned i = 0; i < PART_MAX; i++) {
@@ -389,9 +408,13 @@ index c1a50bd..9ef1574 100644
 +		    (unsigned long long)bytes);
 +		return EFBIG;
 +	}
-+	if (kmem_alloc_contig(kernel_map, (vm_offset_t *)&p->buf,
-+	    (vm_size_t)bytes, PAGE_MASK, 0xff000, 0, KMA_DATA | KMA_ZERO,
-+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++	dma_bounce = part_bounce_get();
++	if (dma_bounce == NULL) {
++		return ENOMEM;
++	}
++	if (kmem_alloc(kernel_map, (vm_offset_t *)&p->buf,
++	    (vm_size_t)bytes, KMA_ZERO | KMA_DATA,
++	    VM_KERN_MEMORY_OSFMK) != KERN_SUCCESS) {
 +		printf("SWEET MODEM: rmtfs partition %s: no %llu bytes\n", name,
 +		    (unsigned long long)bytes);
 +		p->buf = NULL;
@@ -401,7 +424,7 @@ index c1a50bd..9ef1574 100644
 +		uint32_t n = (uint32_t)MIN((uint64_t)PART_CHUNK, bytes - off);
 +
 +		err = emmc_read(lba + off / SECTOR_SIZE, n / SECTOR_SIZE,
-+		    p->buf + off);
++		    dma_bounce);
 +		if (err) {
 +			printf("SWEET MODEM: rmtfs %s read failed %d at %llu\n",
 +			    name, err, (unsigned long long)off);
@@ -410,6 +433,7 @@ index c1a50bd..9ef1574 100644
 +			p->buf = NULL;
 +			return err;
 +		}
++		memcpy((uint8_t *)p->buf + off, dma_bounce, n);
 +	}
 +	p->used = TRUE;
 +	p->lba = lba;
@@ -525,6 +549,7 @@ index c1a50bd..9ef1574 100644
 +		g_rmtfs_ready = TRUE;
 +		printf("SWEET MODEM: rmtfs buffer %08x+%x ready\n", pa32,
 +		    RMTFS_BUF_SIZE);
++		(void)part_bounce_get();
 +	}
 +	*pa = g_rmtfs_pa;
 +	*size = RMTFS_BUF_SIZE;
@@ -564,7 +589,7 @@ index c1a50bd..9ef1574 100644
  	err = fat_lookup(name, &cluster, &size);
  	if (err) {
  		printf("SWEET MODEM: %s not found\n", name);
-@@ -705,27 +1147,55 @@ fat_read_blob(const char *name, vm_offset_t dst, uint32_t want)
+@@ -705,27 +1172,55 @@ fat_read_blob(const char *name, vm_offset_t dst, uint32_t want)
  		return EINVAL;
  	}
  	while (off < size) {
@@ -625,7 +650,7 @@ index c1a50bd..9ef1574 100644
  }
  
  /* --- MBA ------------------------------------------------------------------ */
-@@ -969,7 +1439,7 @@ modem_load_segments(void)
+@@ -969,7 +1464,7 @@ modem_load_segments(void)
  	const uint8_t *ph;
  	uint32_t phoff, phnum, region_start = 0xffffffffu, region_end = 0;
  	uint32_t i, len, paddr, filesz, memsz, status;
@@ -634,7 +659,7 @@ index c1a50bd..9ef1574 100644
  	int err;
  
  	phoff = le32(mdt + 28);
-@@ -1003,13 +1473,10 @@ modem_load_segments(void)
+@@ -1003,13 +1498,10 @@ modem_load_segments(void)
  		    "carve-out\n", region_start, region_end);
  		return EINVAL;
  	}
@@ -651,7 +676,7 @@ index c1a50bd..9ef1574 100644
  
  	{
  		uint32_t src[1] = { VMID_HLOS };
-@@ -1017,18 +1484,22 @@ modem_load_segments(void)
+@@ -1017,18 +1509,22 @@ modem_load_segments(void)
  		uint32_t perm[2] = { PERM_READ | PERM_WRITE,
  		    PERM_READ | PERM_WRITE };
  
@@ -680,7 +705,7 @@ index c1a50bd..9ef1574 100644
  
  		ph = mdt + phoff + i * 32;
  		if (le32(ph) != 1 ||
-@@ -1043,16 +1514,22 @@ modem_load_segments(void)
+@@ -1043,16 +1539,22 @@ modem_load_segments(void)
  			printf("SWEET MODEM: blob %u is outside the image\n", i);
  			return EINVAL;
  		}
@@ -706,7 +731,7 @@ index c1a50bd..9ef1574 100644
  		}
  		if (len == 0) {
  			mwr(rmb, RMB_PMI_CODE_START, paddr);
-@@ -1074,11 +1551,16 @@ modem_load_segments(void)
+@@ -1074,11 +1576,16 @@ modem_load_segments(void)
  		uint32_t dst[1] = { VMID_MSS_MSA };
  		uint32_t perm[1] = { PERM_READ | PERM_WRITE };
  
@@ -728,7 +753,7 @@ index c1a50bd..9ef1574 100644
  	}
  	return 0;
  }
-@@ -1195,7 +1677,9 @@ lavender_modem_thread(__unused void *arg, __unused wait_result_t wr_)
+@@ -1195,7 +1702,9 @@ lavender_modem_thread(__unused void *arg, __unused wait_result_t wr_)
  				printf("SWEET MODEM: no memory for the MDT\n");
  			} else if (modem_load_mdt() == 0 &&
  			    modem_load_segments() == 0) {
