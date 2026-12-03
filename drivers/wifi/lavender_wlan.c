@@ -1207,6 +1207,8 @@ struct tftp_sess {
 	uint32_t node, port, rport, size, blk, sent, wlen;
 	uint32_t wsize, timeout, rsize, seek;
 	uint32_t seq, last_ms, last_ack;
+	uint8_t *ram;
+	uint32_t ram_len;
 	char name[13];
 	char path[64];
 };
@@ -1220,6 +1222,27 @@ static char t_wr_name[64];
 
 static void wlan_tftp_sess_rx(uint32_t port, uint32_t src_port,
     const uint8_t *d, uint32_t len);
+
+static void
+wlan_tftp_free_ram(struct tftp_sess *s)
+{
+	if (s->ram != NULL) {
+		kmem_free(kernel_map, (vm_offset_t)s->ram, (vm_size_t)round_page(s->ram_len));
+		s->ram = NULL;
+		s->ram_len = 0;
+	}
+}
+
+static boolean_t
+wlan_tftp_active(void)
+{
+	for (unsigned i = 0; i < TFTP_MAX_SESS; i++) {
+		if (t_sess[i].used && !t_sess[i].write) {
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
 
 static void
 wlan_tftp_reply(struct tftp_sess *s, uint32_t n)
@@ -1253,12 +1276,16 @@ wlan_tftp_data(struct tftp_sess *s, uint32_t block)
 	if (s->wr_src && off < s->size) {
 		n = MIN(s->blk, s->size - off);
 		memcpy(t_pkt + 4, t_wr + off, n);
+	} else if (s->ram != NULL && off < s->ram_len) {
+		n = MIN(s->blk, s->ram_len - off);
+		memcpy(t_pkt + 4, s->ram + off, n);
 	} else if (!s->wr_src && off < s->size) {
 		r = lavender_modem_fw_read(s->name, off, t_pkt + 4, s->blk);
 		if (r < 0) {
 			printf("SWEET WLAN: tftp %s read %u failed %d\n", s->name,
 			    off, r);
 			wlan_tftp_error(s, 2, "read error");
+			wlan_tftp_free_ram(s);
 			s->used = FALSE;
 			return;
 		}
@@ -1494,6 +1521,7 @@ wlan_tftp_req(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
 	if (s->used) {
 		printf("SWEET WLAN: tftp evict %s port %x\n", s->name, s->port);
 	}
+	wlan_tftp_free_ram(s);
 	memset(s, 0, sizeof(*s));
 	s->seq = ++t_seq;
 	s->last_ms = g_ms;
@@ -1641,6 +1669,27 @@ wlan_tftp_req(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
 				s->used = FALSE;
 				return;
 			}
+			/*
+			 * 0728: Pre-read firmware file into RAM once on RRQ so each
+			 * 1472-byte block serves from memory instead of re-walking
+			 * the FAT chain and re-reading 16 KiB eMMC clusters per block
+			 * (which took >15 s on WLANMDSP.MBN and tripped SSR FATAL).
+			 */
+			if (s->size > 0 && s->size <= (8u << 20)) {
+				vm_offset_t rva = 0;
+				if (kmem_alloc(kernel_map, &rva, (vm_size_t)round_page(s->size),
+				    KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+					int rd = lavender_modem_fw_read(s->name, 0, (void *)rva, s->size);
+					if (rd == (int)s->size) {
+						s->ram = (uint8_t *)rva;
+						s->ram_len = s->size;
+						printf("SWEET WLAN: tftp %s cached %u bytes in RAM\n",
+						    s->name, s->ram_len);
+					} else {
+						kmem_free(kernel_map, rva, (vm_size_t)round_page(s->size));
+					}
+				}
+			}
 		}
 	}
 	s->used = TRUE;
@@ -1719,6 +1768,7 @@ wlan_tftp_sess_rx(uint32_t port, uint32_t src_port, const uint8_t *d,
 			if (s->last) {
 				printf("SWEET WLAN: tftp %s done (%u bytes)\n",
 				    s->name, s->size);
+				wlan_tftp_free_ram(s);
 				s->used = FALSE;
 			} else {
 				wlan_tftp_window(s, s->sent + 1);
@@ -1751,6 +1801,7 @@ wlan_tftp_sess_rx(uint32_t port, uint32_t src_port, const uint8_t *d,
 		break;
 	case TFTP_ERROR:
 		printf("SWEET WLAN: tftp %s peer error %u\n", s->name, block);
+		wlan_tftp_free_ram(s);
 		s->used = FALSE;
 		break;
 	default:
@@ -6740,7 +6791,20 @@ lavender_wlan_after_modem(void)
 						}
 						uint32_t act = wlan_radio_poll(i2);
 						if (act == 0) {
-							wlan_wait(1);
+							if (wlan_tftp_active()) {
+								uint32_t prev = g_rx_msgs + g_tx_msgs;
+								for (int k = 0; k < 20 && wlan_tftp_active(); k++) {
+									wlan_glink_poll(i2);
+									if (g_rx_msgs + g_tx_msgs != prev) {
+										prev = g_rx_msgs + g_tx_msgs;
+										k = 0;
+									} else {
+										delay(50);
+									}
+								}
+							} else {
+								wlan_wait(1);
+							}
 						}
 					}
 				} else {

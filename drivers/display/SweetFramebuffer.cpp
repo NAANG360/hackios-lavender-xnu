@@ -1034,6 +1034,15 @@ AppleCLCD::directPresent(const uint8_t *rec)
 		if ((pa & 0xf) == 0 && pa + (uint64_t)fHeight * s->bytesPerRow < (1ull << 32)) {
 			uintptr_t va = s->kernelAddress();
 			if (va != 0) {
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+				/*
+				 * 0728: Wait for Adreno idle and invalidate CPU dcache over the
+				 * GPU-rendered scanout surface before copying into fFlip; otherwise
+				 * the CPU reads stale cache lines / half-drawn tiles.
+				 */
+				lavender_gpu_wait_idle();
+				lavender_gpu_flush_phys(pa, (uint64_t)fHeight * s->bytesPerRow);
+#endif
 				/*
 				 * Copy into our back buffer and flip: CoreAnimation may start the
 				 * next frame in this surface at once, so scanning it directly let
@@ -1134,7 +1143,13 @@ AppleCLCD::present(const uint8_t *rec)
 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
 			    get32(a, 12), dx, dy, w, h);
 		}
-		if (s == NULL || s == fSurface) {
+		/*
+		 * 0728: Only skip fSurface when dst IS fPixels (fFlip[0] == NULL).
+		 * With MDP5 double-buffering (fFlip[0] != NULL), dst is backBuffer(),
+		 * so skipping fSurface (Surface 1) flipped an untouched 2-frame-old
+		 * back buffer on every alternating frame.
+		 */
+		if (s == NULL || (s == fSurface && fFlip[0] == NULL)) {
 			OSSafeReleaseNULL(s);
 			continue;
 		}

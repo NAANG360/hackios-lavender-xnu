@@ -833,8 +833,12 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 			    client_address->unsigned64BitValue(), used, s->width, s->height, s->pixelFormat, ret);
 		}
 	}
+	bool scanoutTried = false;
 	if (ret == kIOReturnSuccess && s->memory == NULL && sweet_scanout_eligible(s)) {
 		int slot = sweet_scanout_alloc_slot();
+		if (slot >= 0) {
+			scanoutTried = true;
+		}
 		if (slot >= 0) {
 			/*
 			 * Real RAM, physically contiguous and below 4 GiB (the display SMMU is
@@ -874,7 +878,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
 #if defined(ARM64_BOARD_CONFIG_LAVENDER)
-			if (s->allocSize <= SWEET_SCANOUT_SLOT) {
+			/* 0728: Do not retry a failing contiguous scan right after scanout alloc failed. */
+			if (!scanoutTried && s->allocSize <= SWEET_SCANOUT_SLOT) {
 				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
 				    s->allocSize, 0x00000000fffff000ull);
