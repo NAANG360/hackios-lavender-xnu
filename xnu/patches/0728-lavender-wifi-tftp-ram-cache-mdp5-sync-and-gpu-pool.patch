@@ -1,0 +1,235 @@
+From: port_ios lavender
+Subject: [PATCH 0728] lavender: cache TFTP firmware in RAM, fix MDP5 GPU sync & fSurface flip, and raise GPU pool to 192 MiB
+
+Fixes regressions diagnosed from Run #546 boot logs:
+1. bsd/dev/lavender_wlan.c: pre-read TFTP RRQ firmware files (WLANMDSP.MBN)
+   once into RAM and drain active TFTP transfers without 1 ms per-block sleep
+   so the 3.86 MiB transfer completes in <1 s instead of tripping the modem's
+   15 s elf_loader watchdog (SSR FATAL).
+2. iokit/Kernel/arm/SweetFramebuffer.cpp: wait for Adreno GPU idle and flush
+   CPU dcache in directPresent() before copying into fFlip, and copy fSurface
+   (Surface 1) into backBuffer() when fFlip[0] != NULL instead of skipping it
+   (which flipped a stale 2-frame-old buffer on every alternating frame).
+3. iokit/Kernel/arm/SweetSurface.cpp: skip duplicate contiguous allocation
+   scans when sweet_scanout_eligible() already failed for that surface.
+4. iokit/Kernel/arm/LavenderGPU.cpp: try 192/160 MiB early contiguous GPU
+   pool before falling back to 128/96/64 MiB so concurrent full-screen app
+   FBOs (Photos/Dialer) stop hitting 0xe00002bd OOM.
+---
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index ff9e3f2..7c5a3fc 100755
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -1207,6 +1207,8 @@ struct tftp_sess {
+ 	uint32_t node, port, rport, size, blk, sent, wlen;
+ 	uint32_t wsize, timeout, rsize, seek;
+ 	uint32_t seq, last_ms, last_ack;
++	uint8_t *ram;
++	uint32_t ram_len;
+ 	char name[13];
+ 	char path[64];
+ };
+@@ -1221,6 +1223,27 @@ static char t_wr_name[64];
+ static void wlan_tftp_sess_rx(uint32_t port, uint32_t src_port,
+     const uint8_t *d, uint32_t len);
+ 
++static void
++wlan_tftp_free_ram(struct tftp_sess *s)
++{
++	if (s->ram != NULL) {
++		kmem_free(kernel_map, (vm_offset_t)s->ram, (vm_size_t)round_page(s->ram_len));
++		s->ram = NULL;
++		s->ram_len = 0;
++	}
++}
++
++static boolean_t
++wlan_tftp_active(void)
++{
++	for (unsigned i = 0; i < TFTP_MAX_SESS; i++) {
++		if (t_sess[i].used && !t_sess[i].write) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
+ static void
+ wlan_tftp_reply(struct tftp_sess *s, uint32_t n)
+ {
+@@ -1253,12 +1276,16 @@ wlan_tftp_data(struct tftp_sess *s, uint32_t block)
+ 	if (s->wr_src && off < s->size) {
+ 		n = MIN(s->blk, s->size - off);
+ 		memcpy(t_pkt + 4, t_wr + off, n);
++	} else if (s->ram != NULL && off < s->ram_len) {
++		n = MIN(s->blk, s->ram_len - off);
++		memcpy(t_pkt + 4, s->ram + off, n);
+ 	} else if (!s->wr_src && off < s->size) {
+ 		r = lavender_modem_fw_read(s->name, off, t_pkt + 4, s->blk);
+ 		if (r < 0) {
+ 			printf("SWEET WLAN: tftp %s read %u failed %d\n", s->name,
+ 			    off, r);
+ 			wlan_tftp_error(s, 2, "read error");
++			wlan_tftp_free_ram(s);
+ 			s->used = FALSE;
+ 			return;
+ 		}
+@@ -1494,6 +1521,7 @@ wlan_tftp_req(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
+ 	if (s->used) {
+ 		printf("SWEET WLAN: tftp evict %s port %x\n", s->name, s->port);
+ 	}
++	wlan_tftp_free_ram(s);
+ 	memset(s, 0, sizeof(*s));
+ 	s->seq = ++t_seq;
+ 	s->last_ms = g_ms;
+@@ -1641,6 +1669,27 @@ wlan_tftp_req(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
+ 				s->used = FALSE;
+ 				return;
+ 			}
++			/*
++			 * 0728: Pre-read firmware file into RAM once on RRQ so each
++			 * 1472-byte block serves from memory instead of re-walking
++			 * the FAT chain and re-reading 16 KiB eMMC clusters per block
++			 * (which took >15 s on WLANMDSP.MBN and tripped SSR FATAL).
++			 */
++			if (s->size > 0 && s->size <= (8u << 20)) {
++				vm_offset_t rva = 0;
++				if (kmem_alloc(kernel_map, &rva, (vm_size_t)round_page(s->size),
++				    KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++					int rd = lavender_modem_fw_read(s->name, 0, (void *)rva, s->size);
++					if (rd == (int)s->size) {
++						s->ram = (uint8_t *)rva;
++						s->ram_len = s->size;
++						printf("SWEET WLAN: tftp %s cached %u bytes in RAM\n",
++						    s->name, s->ram_len);
++					} else {
++						kmem_free(kernel_map, rva, (vm_size_t)round_page(s->size));
++					}
++				}
++			}
+ 		}
+ 	}
+ 	s->used = TRUE;
+@@ -1719,6 +1768,7 @@ wlan_tftp_sess_rx(uint32_t port, uint32_t src_port, const uint8_t *d,
+ 			if (s->last) {
+ 				printf("SWEET WLAN: tftp %s done (%u bytes)\n",
+ 				    s->name, s->size);
++				wlan_tftp_free_ram(s);
+ 				s->used = FALSE;
+ 			} else {
+ 				wlan_tftp_window(s, s->sent + 1);
+@@ -1751,6 +1801,7 @@ wlan_tftp_sess_rx(uint32_t port, uint32_t src_port, const uint8_t *d,
+ 		break;
+ 	case TFTP_ERROR:
+ 		printf("SWEET WLAN: tftp %s peer error %u\n", s->name, block);
++		wlan_tftp_free_ram(s);
+ 		s->used = FALSE;
+ 		break;
+ 	default:
+@@ -6740,7 +6791,20 @@ lavender_wlan_after_modem(void)
+ 						}
+ 						uint32_t act = wlan_radio_poll(i2);
+ 						if (act == 0) {
+-							wlan_wait(1);
++							if (wlan_tftp_active()) {
++								uint32_t prev = g_rx_msgs + g_tx_msgs;
++								for (int k = 0; k < 20 && wlan_tftp_active(); k++) {
++									wlan_glink_poll(i2);
++									if (g_rx_msgs + g_tx_msgs != prev) {
++										prev = g_rx_msgs + g_tx_msgs;
++										k = 0;
++									} else {
++										delay(50);
++									}
++								}
++							} else {
++								wlan_wait(1);
++							}
+ 						}
+ 					}
+ 				} else {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index c7c8c22..de986cb 100755
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1034,6 +1034,15 @@ AppleCLCD::directPresent(const uint8_t *rec)
+ 		if ((pa & 0xf) == 0 && pa + (uint64_t)fHeight * s->bytesPerRow < (1ull << 32)) {
+ 			uintptr_t va = s->kernelAddress();
+ 			if (va != 0) {
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++				/*
++				 * 0728: Wait for Adreno idle and invalidate CPU dcache over the
++				 * GPU-rendered scanout surface before copying into fFlip; otherwise
++				 * the CPU reads stale cache lines / half-drawn tiles.
++				 */
++				lavender_gpu_wait_idle();
++				lavender_gpu_flush_phys(pa, (uint64_t)fHeight * s->bytesPerRow);
++#endif
+ 				/*
+ 				 * Copy into our back buffer and flip: CoreAnimation may start the
+ 				 * next frame in this surface at once, so scanning it directly let
+@@ -1134,7 +1143,13 @@ AppleCLCD::present(const uint8_t *rec)
+ 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
+-		if (s == NULL || s == fSurface) {
++		/*
++		 * 0728: Only skip fSurface when dst IS fPixels (fFlip[0] == NULL).
++		 * With MDP5 double-buffering (fFlip[0] != NULL), dst is backBuffer(),
++		 * so skipping fSurface (Surface 1) flipped an untouched 2-frame-old
++		 * back buffer on every alternating frame.
++		 */
++		if (s == NULL || (s == fSurface && fFlip[0] == NULL)) {
+ 			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 1b0a663..8bf38a3 100755
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -833,8 +833,12 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			    client_address->unsigned64BitValue(), used, s->width, s->height, s->pixelFormat, ret);
+ 		}
+ 	}
++	bool scanoutTried = false;
+ 	if (ret == kIOReturnSuccess && s->memory == NULL && sweet_scanout_eligible(s)) {
+ 		int slot = sweet_scanout_alloc_slot();
++		if (slot >= 0) {
++			scanoutTried = true;
++		}
+ 		if (slot >= 0) {
+ 			/*
+ 			 * Real RAM, physically contiguous and below 4 GiB (the display SMMU is
+@@ -874,7 +878,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+ #if defined(ARM64_BOARD_CONFIG_LAVENDER)
+-			if (s->allocSize <= SWEET_SCANOUT_SLOT) {
++			/* 0728: Do not retry a failing contiguous scan right after scanout alloc failed. */
++			if (!scanoutTried && s->allocSize <= SWEET_SCANOUT_SLOT) {
+ 				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
+ 				    s->allocSize, 0x00000000fffff000ull);
+diff --git a/iokit/Kernel/arm/LavenderGPU.cpp b/iokit/Kernel/arm/LavenderGPU.cpp
+index 02443a2..b9d4c11 100644
+--- a/iokit/Kernel/arm/LavenderGPU.cpp
++++ b/iokit/Kernel/arm/LavenderGPU.cpp
+@@ -122,12 +122,14 @@ static void
+ lavPoolInit(void)
+ {
+ 	/*
+-	 * 0726: Restore 128 MiB pool (with 96/64 MiB fallbacks). 64 MiB filled
+-	 * once backboardd + sweetgl (64 MiB surface cache) opened Phone/Photos/
+-	 * Spotlight, causing 10 MiB BO OOMs (0xe00002bd) and black app screens.
++	 * 0728: Raise early contiguous GPU pool to 192 MiB (with 160/128/96/64 MiB
++	 * fallbacks). 128 MiB still hit 10 MiB BO OOMs (0xe00002bd) once Photos,
++	 * Dialer, SpringBoard, and backboardd held concurrent full-screen FBOs,
++	 * leaving Photos and Dialer blank white.
+ 	 */
+ 	static const uint64_t sizes[] = {
+-		128ull << 20, 96ull << 20, 64ull << 20, 48ull << 20, 32ull << 20, 16ull << 20
++		192ull << 20, 160ull << 20, 128ull << 20, 96ull << 20,
++		64ull << 20, 48ull << 20, 32ull << 20, 16ull << 20
+ 	};
+ 
+ 	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]) && gPool == NULL; i++) {
