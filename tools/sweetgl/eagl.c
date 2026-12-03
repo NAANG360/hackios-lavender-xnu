@@ -2275,32 +2275,61 @@ sgl_find_qc_table(const struct mach_header_64 *mh, intptr_t slide,
 	return NULL;
 }
 
-static uint8_t *
-sgl_find_qc_cases(const uint8_t *text, size_t text_size, uint8_t *out_def)
+static bool
+sgl_match_qc_cases_at(const uint8_t *b, const char **table, uint8_t *out_def, unsigned min_distinct)
 {
-	if (text == NULL || text_size < 0x100) {
+	uint8_t def = b[3]; /* fn 0x14 (NULL in table) */
+	if (def < 0x10 || b[2] == def || b[0x15] != def || b[0x16] != def || b[0x1c] != def) {
+		return false;
+	}
+	if (b[0] == def && b[1] == def && b[4] == def && b[5] == def) {
+		return false;
+	}
+	uint8_t seen[32];
+	unsigned nseen = 0;
+	for (unsigned k = 0; k < 0x1e; k++) {
+		uint8_t v = b[k];
+		if (table[0x11 + k] == NULL && v != def) {
+			return false;
+		}
+		if (v != def) {
+			bool dup = false;
+			for (unsigned j = 0; j < nseen; j++) {
+				if (seen[j] == v) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup && nseen < 32) {
+				seen[nseen++] = v;
+			}
+		}
+	}
+	if (nseen < min_distinct) {
+		return false;
+	}
+	*out_def = def;
+	return true;
+}
+
+static uint8_t *
+sgl_find_qc_cases(const uint8_t *text, size_t text_size, const char **table, uint8_t *out_def)
+{
+	if (text == NULL || text_size < 0x100 || table == NULL) {
 		return NULL;
 	}
 	/*
-	 * Locate create_shader()'s 1-byte jump table indexed by (fn - 0x11):
-	 *   idx 2 (fn 0x13 colorMatrix4x4Bias) == 0 (first case)
-	 *   idx 3 (0x14), 0x15 (0x26), 0x16 (0x27), 0x1c (0x2d) == def (>= 0x60)
-	 *   preceded within 32 bytes by arm64 `br xN` (0xd61f0000..0xd61f03ff).
+	 * Pass 1: Locate create_shader()'s 1-byte jump table indexed by (fn - 0x11)
+	 * inline in __TEXT,__text within 64 bytes after arm64 `br xN`.
+	 * Relaxed for iOS 16.7.16: do not assume case 0x13 == 0 or def >= 0x60.
 	 */
-	for (size_t o = 32; o + 0x20 <= text_size; o++) {
-		const uint8_t *b = text + o;
-		if (b[2] != 0) {
-			continue;
-		}
-		uint8_t def = b[3];
-		if (def < 0x60 || b[0x15] != def || b[0x16] != def || b[0x1c] != def) {
-			continue;
-		}
-		if (b[0] == def && b[1] == def && b[4] == def && b[5] == def) {
+	for (size_t o = 64; o + 0x20 <= text_size; o++) {
+		uint8_t def = 0;
+		if (!sgl_match_qc_cases_at(text + o, table, &def, 4)) {
 			continue;
 		}
 		bool has_br = false;
-		for (size_t back = 4; back <= 32; back += 4) {
+		for (size_t back = 4; back <= 64; back += 4) {
 			if (((o - back) & 3) != 0) {
 				continue;
 			}
@@ -2315,7 +2344,19 @@ sgl_find_qc_cases(const uint8_t *text, size_t text_size, uint8_t *out_def)
 			continue;
 		}
 		*out_def = def;
-		return (uint8_t *)(uintptr_t)(b - 0x11);
+		return (uint8_t *)(uintptr_t)(text + o - 0x11);
+	}
+	/*
+	 * Pass 2: Clang may place the 1-byte jump table in __TEXT,__const away
+	 * from `br xN`. Require stricter distinct-case count (>= 6) and exact
+	 * NULL-entry match against tex_fragment_shaders[0x11..0x2e].
+	 */
+	for (size_t o = 0; o + 0x20 <= text_size; o++) {
+		uint8_t def = 0;
+		if (sgl_match_qc_cases_at(text + o, table, &def, 6)) {
+			*out_def = def;
+			return (uint8_t *)(uintptr_t)(text + o - 0x11);
+		}
 	}
 	return NULL;
 }
@@ -2341,18 +2382,28 @@ sgl_install_texfns(void)
 			intptr_t slide = _dyld_get_image_vmaddr_slide(i);
 			table = sgl_find_qc_table(mh, slide, &text, &text_size);
 			if (table != NULL) {
-				cases = sgl_find_qc_cases(text, text_size, &def);
+				cases = sgl_find_qc_cases(text, text_size, table, &def);
 			}
 			break;
 		}
 	}
 	if (table == NULL || cases == NULL || table[0x13] == NULL ||
-	    strcmp(table[0x13], "colorMatrix4x4Bias(s0)") != 0 || cases[0x13] != 0) {
-		sweet_drm_log("sweetgl: texture function fixes: unexpected QuartzCore (tbl=%p cases=%p def=%#x), not installed",
-		    (void *)table, (void *)cases, def);
+	    strcmp(table[0x13], "colorMatrix4x4Bias(s0)") != 0 || cases[0x13] == def) {
+		uint32_t mask = 0;
+		if (table != NULL) {
+			for (unsigned k = 0; k < 0x1e; k++) {
+				if (table[0x11 + k] != NULL) {
+					mask |= 1u << k;
+				}
+			}
+		}
+		sweet_drm_log("sweetgl: texture function fixes: unexpected QuartzCore (tbl=%p cases=%p def=%#x mask=%#x), not installed",
+		    (void *)table, (void *)cases, def, mask);
 		return;
 	}
-	sweet_drm_log("sweetgl: QuartzCore texfn table=%p cases=%p def=%#x", (void *)table, (void *)cases, def);
+	uint8_t cm_case = cases[0x13];
+	sweet_drm_log("sweetgl: QuartzCore texfn table=%p cases=%p def=%#x cm=%#x",
+	    (void *)table, (void *)cases, def, cm_case);
 	for (size_t i = 0; i < sizeof(sgl_texfns) / sizeof(sgl_texfns[0]); i++) {
 		uint8_t fn = sgl_texfns[i].fn, uniforms = sgl_texfns[i].uniforms;
 		if (table[fn] != NULL || cases[fn] != def) {
@@ -2360,12 +2411,14 @@ sgl_install_texfns(void)
 			    (void *)table[fn], cases[fn]);
 			continue;
 		}
-		/* Only patch 0x27 (uniforms=0x95) if jump-table layout matches def==0xde. */
-		if (uniforms != 0 && uniforms != 0xde && def != 0xde) {
+		/* Map uniforms==0 (color_matrix) to whatever jump slot case 0x13 uses. */
+		if (uniforms == 0) {
+			uniforms = cm_case;
+		} else if (uniforms != 0xde && def != 0xde) {
 			sweet_drm_log("sweetgl: texture function %#x: skipped (jump def %#x != 0xde)", fn, def);
 			continue;
 		}
-		bool write_case = (uniforms != 0xde);
+		bool write_case = (sgl_texfns[i].uniforms != 0xde);
 		bool ok = sgl_write_const(&table[fn], &sgl_texfns[i].expr, sizeof(char *), VM_PROT_READ) &&
 		    (!write_case || sgl_write_const(&cases[fn], &uniforms, 1, VM_PROT_READ | VM_PROT_EXECUTE));
 		sweet_drm_log("sweetgl: texture function %#x = %s: %s", fn, sgl_texfns[i].expr, ok ? "installed" : "FAILED");
