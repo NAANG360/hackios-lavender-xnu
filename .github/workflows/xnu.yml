@@ -78,6 +78,10 @@ on:
         description: "Optional SDM660 MSS/QDSP6 bring-up on verbose iosboot.img (0 = off, 1 = clocks, 2 = MBA, 3 = full MODEM.MDT auth)"
         required: false
         default: "0"
+      extra_boot_args:
+        description: "Optional space-separated extra XNU boot-args appended to COMMON (e.g. sweetfb_mdp=0 sweetfb_stayon=1)"
+        required: false
+        default: ""
   push:
     branches: [main, integration/lavender-ios16-base]
     paths:
@@ -416,6 +420,10 @@ jobs:
             FB_VERIFY="--require sweetfbtest=1"
           fi
           COMMON="$COMMON $FB_ARG sweetrtc=$(date +%s)"
+          EXTRA_BOOT_ARGS="${{ inputs.extra_boot_args }}"
+          if [ -n "$EXTRA_BOOT_ARGS" ]; then
+            COMMON="$COMMON $EXTRA_BOOT_ARGS"
+          fi
 
           PANEL="${{ inputs.panel_console || 'text' }}"
           NOCONSOLE=0
