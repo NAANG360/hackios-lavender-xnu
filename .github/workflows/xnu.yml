@@ -78,6 +78,10 @@ on:
         description: "SDM660 MSS/QDSP6 bring-up level (0 = off, 1 = clocks, 2 = MBA, 3 = full MODEM.MDT auth)"
         required: false
         default: "3"
+      lavaud_step:
+        description: "LPASS/ADSP + PM660L speaker & mic audio level (0 = off, 13 = full speaker+mic + /dev/lavender-audio)"
+        required: false
+        default: "13"
       extra_boot_args:
         description: "Optional space-separated extra XNU boot-args appended to COMMON (e.g. sweetfb_mdp=0 sweetfb_stayon=1)"
         required: false
@@ -463,11 +467,15 @@ jobs:
           WIFI_DIAG_ARGS=""
           SWEETWLAN_STEP="${{ inputs.sweetwlan_step }}"
           SWEETMODEM_STEP="${{ inputs.sweetmodem_step }}"
+          LAVAUD_STEP="${{ inputs.lavaud_step }}"
           if [ -n "$SWEETWLAN_STEP" ] && [ "$SWEETWLAN_STEP" != "0" ]; then
             WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetwlan=$SWEETWLAN_STEP sweetwlandelay=6"
           fi
           if [ -n "$SWEETMODEM_STEP" ] && [ "$SWEETMODEM_STEP" != "0" ]; then
-            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetmodem=$SWEETMODEM_STEP sweetmodemdelay=20"
+            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetmodem=$SWEETMODEM_STEP sweetmodemdelay=40"
+          fi
+          if [ -n "$LAVAUD_STEP" ] && [ "$LAVAUD_STEP" != "0" ]; then
+            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS lavaud=$LAVAUD_STEP lavauddelay=30 lavaudforce=1 lavaudcopy=1"
           fi
           # Preferred image: visible verbose boot text over the existing Apple
           # boot mark, with the persistent log ring and detailed CS diagnostics.

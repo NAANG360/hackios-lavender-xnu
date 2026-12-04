@@ -96,6 +96,9 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
+#include <sys/conf.h>
+#include <sys/uio.h>
+#include <miscfs/devfs/devfs.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
@@ -321,22 +324,35 @@ struct smp2p_entry {
 #define AFE_PARAM_ID_CLOCK_SET         0x00010290u
 #define AFE_CLK_INT4_MI2S_IBIT         0x00000113u
 #define AFE_PORT_INT4_MI2S_RX          0x1036u
+/* 0732: Built-in mic AFE TX port (INT3_MI2S_TX) and bit clock. */
+#define AFE_CLK_INT3_MI2S_IBIT         0x00000111u
+#define AFE_PORT_INT3_MI2S_TX          0x1035u
 
-/* ADM, F6: the playback device path (COPP) to the AFE port. */
+/* ADM, F6: playback (speaker) and capture (mic) device paths. */
 #define APR_SVC_ASM                    7u
 #define APR_SVC_ADM                    8u
 #define ADM_CMD_DEVICE_OPEN_V5         0x00010326u
 #define ADM_CMDRSP_DEVICE_OPEN_V5      0x00010329u
 #define ADM_PATH_PLAYBACK              1u
+#define ADM_PATH_LIVE_REC              2u
 #define ADM_TOPOLOGY_NONE              0x00010312u
 #define ADM_CMD_MATRIX_MAP_ROUTINGS_V5 0x00010325u
 #define ADM_MATRIX_AUDIO_RX            0u
+#define ADM_MATRIX_AUDIO_TX            1u
+#define ASM_CMD_SHARED_MEM_MAP_REGIONS    0x00010D92u
+#define ASM_CMDRSP_SHARED_MEM_MAP_REGIONS 0x00010D93u
 #define ASM_STREAM_CMD_OPEN_WRITE_V3   0x00010DB3u
+#define ASM_STREAM_CMD_OPEN_READ_V3    0x00010DB4u
 #define ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2 0x00010D98u
 #define ASM_SESSION_CMD_RUN_V2         0x00010DAAu
+#define ASM_DATA_CMD_WRITE_V2          0x00010DABu
+#define ASM_DATA_EVENT_WRITE_DONE_V2   0x00010D99u
+#define ASM_DATA_CMD_READ_V2           0x00010DACu
+#define ASM_DATA_EVENT_READ_DONE_V2    0x00010D9Au
 #define ASM_TOPOLOGY_NONE              0x00010C68u
 #define ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2 0x00010DA5u
 #define STREAM_PORT                    0x0101u
+#define CAPTURE_PORT                   0x0201u
 
 struct glink_msg {
 	uint16_t cmd, p1;
@@ -411,7 +427,13 @@ static struct glink_intent glink_ri[GLINK_MAX_INTENTS];
 static unsigned glink_ri_count;
 static unsigned glink_tx_msgs, glink_rx_msgs;
 static unsigned glink_intent_log;
-static uint32_t adm_status, adm_copp;
+static uint32_t adm_status, adm_copp, adm_cap_copp;
+static uint32_t asm_play_mem_handle, asm_cap_mem_handle;
+static volatile uint32_t asm_play_done, asm_cap_done, asm_cap_bytes;
+static vm_offset_t asm_play_va, asm_cap_va;
+static uint64_t asm_play_pa, asm_cap_pa;
+static int audio_cdev_major = -1;
+static int audio_ready_play, audio_ready_cap;
 
 static inline uint32_t
 audio_rd(vm_offset_t base, uint32_t off)
@@ -2322,21 +2344,44 @@ glink_rx_one(void)
 				    ((a->hdr_field >> 4) & 0x0fu) * 4u;
 
 				if ((a->opcode == 0x000110E8u ||
-				    a->opcode == ADM_CMDRSP_DEVICE_OPEN_V5) &&
-				    len >= hdr_bytes + 8) {
+				    a->opcode == ADM_CMDRSP_DEVICE_OPEN_V5 ||
+				    a->opcode == ASM_CMDRSP_SHARED_MEM_MAP_REGIONS ||
+				    a->opcode == ASM_DATA_EVENT_WRITE_DONE_V2 ||
+				    a->opcode == ASM_DATA_EVENT_READ_DONE_V2) &&
+				    len >= hdr_bytes + 4) {
 					const uint8_t *p = buf + hdr_bytes;
+					uint32_t w0 = audio_le32(p);
+					uint32_t w1 = len >= hdr_bytes + 8 ? audio_le32(p + 4) : 0;
 
-					printf("SWEET AUDIO: APR rsp %08x "
-					    "payload %08x %08x\n", a->opcode,
-					    audio_le32(p), audio_le32(p + 4));
-					if (a->opcode ==
-					    ADM_CMDRSP_DEVICE_OPEN_V5) {
-						adm_status = audio_le32(p);
-						adm_copp = audio_le32(p + 4) &
-						    0xffffu;
-						printf("SWEET AUDIO: ADM "
-						    "status %u copp %x\n",
-						    adm_status, adm_copp);
+					if (a->opcode == ADM_CMDRSP_DEVICE_OPEN_V5) {
+						if (a->token == 15) {
+							adm_cap_copp = w1 & 0xffffu;
+							printf("SWEET AUDIO: ADM TX(mic) status %u copp %x\n",
+							    w0, adm_cap_copp);
+						} else {
+							adm_status = w0;
+							adm_copp = w1 & 0xffffu;
+							printf("SWEET AUDIO: ADM status %u copp %x\n",
+							    adm_status, adm_copp);
+						}
+					} else if (a->opcode == ASM_CMDRSP_SHARED_MEM_MAP_REGIONS) {
+						if (a->token == 21) {
+							asm_cap_mem_handle = w0;
+							printf("SWEET AUDIO: ASM cap mem handle %#x\n", w0);
+						} else {
+							asm_play_mem_handle = w0;
+							printf("SWEET AUDIO: ASM play mem handle %#x\n", w0);
+						}
+					} else if (a->opcode == ASM_DATA_EVENT_WRITE_DONE_V2) {
+						asm_play_done++;
+					} else if (a->opcode == ASM_DATA_EVENT_READ_DONE_V2) {
+						asm_cap_done++;
+						if (len >= hdr_bytes + 12) {
+							asm_cap_bytes = audio_le32(p + 8);
+						}
+					} else {
+						printf("SWEET AUDIO: APR rsp %08x payload %08x %08x\n",
+						    a->opcode, w0, w1);
 					}
 				}
 				printf("SWEET AUDIO: APR raw len %u pkt %u "
@@ -2674,6 +2719,378 @@ audio_asm_route(void)
 	}
 	printf("SWEET AUDIO: ASM/ADM route done (copp %x, tx %u rx %u)\n",
 	    adm_copp, glink_tx_msgs, glink_rx_msgs);
+}
+
+/*
+ * 0732: Power on PM660L analog speaker (DAC + boost) and microphone bias
+ * (MICBIAS1/2) over SPMI SID 3 (0xf000..0xf1ff).
+ */
+static void
+audio_pm660l_enable_spk_mic(void)
+{
+	static const struct {
+		uint16_t reg;
+		uint8_t val;
+		const char *name;
+	} seq[] = {
+		/* Digital codec top/analog/digital clocks */
+		{ 0x0048, 0x01, "DIG_TOP_CLK" },
+		{ 0x0049, 0x01, "DIG_ANA_CLK" },
+		{ 0x004A, 0x01, "DIG_DIG_CLK" },
+		/* Speaker RX bias, DAC, power stage, and boost */
+		{ 0x0193, 0x80, "RX_BIAS_DAC" },
+		{ 0x01C0, 0x1F, "CURRENT_LIMIT" },
+		{ 0x01C1, 0x10, "OUTPUT_VOLTAGE" },
+		{ 0x01C3, 0x80, "BOOST_EN_CTL" },
+		{ 0x01B0, 0x80, "SPKR_DAC_CTL" },
+		{ 0x01B5, 0x80, "SPKR_PWRSTG" },
+		/* Built-in mic bias 1 & 2 */
+		{ 0x0140, 0x80, "MICB_1_EN" },
+		{ 0x0144, 0x80, "MICB_2_EN" },
+	};
+	unsigned ok = 0;
+
+	for (uint32_t i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+		uint8_t before = 0, after = 0;
+		(void)sweet_spmi_lavender_read(3, 0xf000u + seq[i].reg, &before);
+		if (sweet_spmi_lavender_write(3, 0xf000u + seq[i].reg,
+		    (uint8_t)(before | seq[i].val)) == 0) {
+			(void)sweet_spmi_lavender_read(3, 0xf000u + seq[i].reg, &after);
+			ok++;
+		}
+		printf("SWEET AUDIO: PM660L %s [%04x] %02x -> %02x\n",
+		    seq[i].name, seq[i].reg, before, after);
+		audio_wait(5);
+	}
+	printf("SWEET AUDIO: PM660L speaker+mic codec init (%u/%u writes ok)\n",
+	    ok, (unsigned)(sizeof(seq) / sizeof(seq[0])));
+}
+
+/*
+ * 0732: Bring up built-in microphone path on AFE INT3_MI2S_TX (0x1035) ->
+ * ADM capture COPP -> ASM capture stream (48 kHz 16-bit mono).
+ */
+static void
+audio_mic_init(void)
+{
+	struct {
+		uint32_t payload_size;
+		uint32_t mem[3];
+		uint32_t module, param;
+		uint16_t size, reserved;
+		struct afe_clock_set clk;
+	} __attribute__((packed)) clk_pkt;
+	struct {
+		uint16_t port_id, payload_size;
+		uint32_t mem[3];
+		uint32_t module, param;
+		uint16_t size, reserved;
+		struct afe_i2s_cfg cfg;
+	} __attribute__((packed)) pkt;
+	struct {
+		uint16_t port_id, reserved;
+	} __attribute__((packed)) start = { AFE_PORT_INT3_MI2S_TX, 0 };
+	struct {
+		uint16_t flags, mode, endpoint1, endpoint2;
+		uint32_t topology;
+		uint16_t channels, bits;
+		uint32_t rate;
+		uint8_t map[8];
+	} __attribute__((packed)) adm_open;
+	struct {
+		uint32_t mode_flags, enc_cfg_id, topology;
+		uint16_t bits_per_sample, reserved;
+	} __attribute__((packed)) asm_open = {
+		0, ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2, ASM_TOPOLOGY_NONE, 16, 0
+	};
+	struct {
+		uint32_t matrix, sessions;
+		uint16_t session, copps;
+		uint16_t copp[2];
+	} __attribute__((packed)) route = {
+		ADM_MATRIX_AUDIO_TX, 1, 2, 1, { 0, 0 }
+	};
+	uint32_t run[3] = { 0, 0, 0 };
+	uint32_t ms;
+
+	memset(&clk_pkt, 0, sizeof(clk_pkt));
+	clk_pkt.payload_size = 12 + sizeof(clk_pkt.clk);
+	clk_pkt.module = AFE_MODULE_CLOCK_SET;
+	clk_pkt.param = AFE_PARAM_ID_CLOCK_SET;
+	clk_pkt.size = sizeof(clk_pkt.clk);
+	clk_pkt.clk.version = 1;
+	clk_pkt.clk.id = AFE_CLK_INT3_MI2S_IBIT;
+	clk_pkt.clk.hz = 48000 * 16 * 2;
+	clk_pkt.clk.attribute = 4;
+	clk_pkt.clk.enable = 1;
+	(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_SVC_CMD_SET_PARAM,
+	    &clk_pkt, sizeof(clk_pkt), 12);
+	for (ms = 0; ms < 300; ms += 10) {
+		while (glink_rx_one()) {}
+		audio_wait(10);
+	}
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.port_id = AFE_PORT_INT3_MI2S_TX;
+	pkt.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
+	pkt.param = AFE_PARAM_ID_I2S_CONFIG;
+	pkt.size = sizeof(pkt.cfg);
+	pkt.payload_size = 12 + sizeof(pkt.cfg);
+	pkt.cfg.version = 1;
+	pkt.cfg.bit_width = 16;
+	pkt.cfg.channel_mode = 1;
+	pkt.cfg.mono_stereo = 0; /* mono mic */
+	pkt.cfg.ws_src = 1;
+	pkt.cfg.sample_rate = 48000;
+	(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_SET_PARAM_V2,
+	    &pkt, sizeof(pkt), 13);
+	for (ms = 0; ms < 300; ms += 10) {
+		while (glink_rx_one()) {}
+		audio_wait(10);
+	}
+
+	(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_DEVICE_START,
+	    &start, sizeof(start), 14);
+	for (ms = 0; ms < 400; ms += 10) {
+		while (glink_rx_one()) {}
+		audio_wait(10);
+	}
+
+	memset(&adm_open, 0, sizeof(adm_open));
+	adm_open.mode = ADM_PATH_LIVE_REC;
+	adm_open.endpoint1 = AFE_PORT_INT3_MI2S_TX;
+	adm_open.endpoint2 = 0xffff;
+	adm_open.topology = ADM_TOPOLOGY_NONE;
+	adm_open.channels = 1;
+	adm_open.bits = 16;
+	adm_open.rate = 48000;
+	adm_open.map[0] = 4; /* PCM_CHANNEL_FC / mono */
+	(void)glink_send_apr_pkt(APR_SVC_ADM, 0, 0, ADM_CMD_DEVICE_OPEN_V5,
+	    &adm_open, sizeof(adm_open), 15);
+	for (ms = 0; ms < 500; ms += 10) {
+		while (glink_rx_one()) {}
+		audio_wait(10);
+	}
+
+	route.copp[0] = (uint16_t)adm_cap_copp;
+	(void)glink_send_apr_pkt(APR_SVC_ASM, CAPTURE_PORT, CAPTURE_PORT,
+	    ASM_STREAM_CMD_OPEN_READ_V3, &asm_open, sizeof(asm_open), 16);
+	for (ms = 0; ms < 300; ms += 10) {
+		while (glink_rx_one()) {}
+		audio_wait(10);
+	}
+	(void)glink_send_apr_pkt(APR_SVC_ADM, 0, 0,
+	    ADM_CMD_MATRIX_MAP_ROUTINGS_V5, &route, sizeof(route), 17);
+	for (ms = 0; ms < 300; ms += 10) {
+		while (glink_rx_one()) {}
+		audio_wait(10);
+	}
+	(void)glink_send_apr_pkt(APR_SVC_ASM, CAPTURE_PORT, CAPTURE_PORT,
+	    ASM_SESSION_CMD_RUN_V2, run, sizeof(run), 18);
+	for (ms = 0; ms < 300; ms += 10) {
+		while (glink_rx_one()) {}
+		audio_wait(10);
+	}
+	printf("SWEET AUDIO: mic INT3_MI2S_TX (0x1035) ADM/ASM capture ready (copp %x)\n",
+	    adm_cap_copp);
+}
+
+#define AUDIO_DMA_SIZE 16384u
+
+static void
+audio_asm_map_mem(uint16_t port, uint64_t pa, uint32_t size, uint32_t token)
+{
+	struct {
+		uint16_t mem_pool_id;
+		uint16_t num_regions;
+		uint32_t property_flag;
+		uint32_t shm_addr_lsw;
+		uint32_t shm_addr_msw;
+		uint32_t mem_size_bytes;
+	} __attribute__((packed)) map = {
+		0, 1, 0, (uint32_t)(pa & 0xffffffffu), (uint32_t)(pa >> 32), size
+	};
+	uint32_t ms;
+
+	(void)glink_send_apr_pkt(APR_SVC_ASM, port, port,
+	    ASM_CMD_SHARED_MEM_MAP_REGIONS, &map, sizeof(map), token);
+	for (ms = 0; ms < 500; ms += 10) {
+		while (glink_rx_one()) {}
+		audio_wait(10);
+	}
+}
+
+static int
+audio_pcm_write_chunk(const void *buf, uint32_t nbytes)
+{
+	struct {
+		uint32_t buf_addr_lsw;
+		uint32_t buf_addr_msw;
+		uint32_t mem_map_handle;
+		uint32_t buf_size;
+		uint32_t seq_id;
+		uint32_t timestamp_lsw;
+		uint32_t timestamp_msw;
+		uint32_t flags;
+	} __attribute__((packed)) wr;
+	uint32_t done_before = asm_play_done;
+
+	if (!audio_ready_play || asm_play_va == 0 || nbytes == 0) {
+		return EIO;
+	}
+	if (nbytes > AUDIO_DMA_SIZE) {
+		nbytes = AUDIO_DMA_SIZE;
+	}
+	memcpy((void *)asm_play_va, buf, nbytes);
+	flush_dcache64((addr64_t)asm_play_pa, nbytes, TRUE);
+	memset(&wr, 0, sizeof(wr));
+	wr.buf_addr_lsw = (uint32_t)(asm_play_pa & 0xffffffffu);
+	wr.buf_addr_msw = (uint32_t)(asm_play_pa >> 32);
+	wr.mem_map_handle = asm_play_mem_handle;
+	wr.buf_size = nbytes;
+	wr.flags = 0x80000000u; /* no timestamp */
+	if (!glink_send_apr_pkt(APR_SVC_ASM, STREAM_PORT, STREAM_PORT,
+	    ASM_DATA_CMD_WRITE_V2, &wr, sizeof(wr), 30)) {
+		return EIO;
+	}
+	for (uint32_t ms = 0; ms < 250 && asm_play_done == done_before; ms += 5) {
+		while (glink_rx_one()) {}
+		audio_wait(5);
+	}
+	return 0;
+}
+
+static int
+lavender_audio_open(__unused dev_t dev, __unused int flags,
+    __unused int devtype, __unused struct proc *p)
+{
+	return 0;
+}
+
+static int
+lavender_audio_close(__unused dev_t dev, __unused int flags,
+    __unused int devtype, __unused struct proc *p)
+{
+	return 0;
+}
+
+static int
+lavender_audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	static uint8_t kbuf[4096];
+	while (uio_resid(uio) > 0) {
+		uint32_t n = (uint32_t)uio_resid(uio);
+		if (n > sizeof(kbuf)) {
+			n = sizeof(kbuf);
+		}
+		int err = uiomove((caddr_t)kbuf, (int)n, uio);
+		if (err != 0) {
+			return err;
+		}
+		err = audio_pcm_write_chunk(kbuf, n);
+		if (err != 0) {
+			return err;
+		}
+	}
+	return 0;
+}
+
+static int
+lavender_audio_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	struct {
+		uint32_t buf_addr_lsw;
+		uint32_t buf_addr_msw;
+		uint32_t mem_map_handle;
+		uint32_t buf_size;
+		uint32_t seq_id;
+	} __attribute__((packed)) rd;
+	uint32_t n = (uint32_t)uio_resid(uio);
+	uint32_t done_before = asm_cap_done;
+
+	if (!audio_ready_cap || asm_cap_va == 0 || n == 0) {
+		return EIO;
+	}
+	if (n > AUDIO_DMA_SIZE) {
+		n = AUDIO_DMA_SIZE;
+	}
+	memset(&rd, 0, sizeof(rd));
+	rd.buf_addr_lsw = (uint32_t)(asm_cap_pa & 0xffffffffu);
+	rd.buf_addr_msw = (uint32_t)(asm_cap_pa >> 32);
+	rd.mem_map_handle = asm_cap_mem_handle;
+	rd.buf_size = n;
+	if (!glink_send_apr_pkt(APR_SVC_ASM, CAPTURE_PORT, CAPTURE_PORT,
+	    ASM_DATA_CMD_READ_V2, &rd, sizeof(rd), 31)) {
+		return EIO;
+	}
+	for (uint32_t ms = 0; ms < 250 && asm_cap_done == done_before; ms += 5) {
+		while (glink_rx_one()) {}
+		audio_wait(5);
+	}
+	if (asm_cap_done == done_before) {
+		return ETIMEDOUT;
+	}
+	flush_dcache64((addr64_t)asm_cap_pa, n, TRUE);
+	if (asm_cap_bytes > 0 && asm_cap_bytes < n) {
+		n = asm_cap_bytes;
+	}
+	return uiomove((caddr_t)asm_cap_va, (int)n, uio);
+}
+
+static struct cdevsw lavender_audio_cdevsw = {
+	.d_open     = lavender_audio_open,
+	.d_close    = lavender_audio_close,
+	.d_read     = lavender_audio_read,
+	.d_write    = lavender_audio_write,
+	.d_ioctl    = eno_ioctl,
+	.d_stop     = eno_stop,
+	.d_reset    = eno_reset,
+	.d_ttys     = NULL,
+	.d_select   = eno_select,
+	.d_mmap     = eno_mmap,
+	.d_strategy = eno_strat,
+	.d_type     = 0,
+};
+
+static void
+audio_dev_start(void)
+{
+	if (audio_step < 13) {
+		return;
+	}
+	audio_pm660l_enable_spk_mic();
+	audio_mic_init();
+	if (audio_contig(AUDIO_DMA_SIZE, &asm_play_va, &asm_play_pa) == 0) {
+		audio_asm_map_mem(STREAM_PORT, asm_play_pa, AUDIO_DMA_SIZE, 20);
+		audio_ready_play = (asm_play_mem_handle != 0);
+	}
+	if (audio_contig(AUDIO_DMA_SIZE, &asm_cap_va, &asm_cap_pa) == 0) {
+		audio_asm_map_mem(CAPTURE_PORT, asm_cap_pa, AUDIO_DMA_SIZE, 21);
+		audio_ready_cap = (asm_cap_mem_handle != 0);
+	}
+	if (audio_cdev_major < 0) {
+		audio_cdev_major = cdevsw_add(-1, &lavender_audio_cdevsw);
+		if (audio_cdev_major >= 0) {
+			(void)devfs_make_node(makedev(audio_cdev_major, 0),
+			    DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666,
+			    "lavender-audio");
+			printf("SWEET AUDIO: /dev/lavender-audio registered (major %d, spk %d mic %d)\n",
+			    audio_cdev_major, audio_ready_play, audio_ready_cap);
+		}
+	}
+	/* Emit a brief 440 Hz startup chime if speaker DMA mapped cleanly. */
+	if (audio_ready_play) {
+		static int16_t tone[4096]; /* 2048 stereo frames ~= 42 ms per chunk */
+		for (uint32_t i = 0; i < 2048; i++) {
+			int16_t v = ((i % 109) < 54) ? 6000 : -6000;
+			tone[i * 2] = v;
+			tone[i * 2 + 1] = v;
+		}
+		for (int c = 0; c < 4; c++) {
+			(void)audio_pcm_write_chunk(tone, sizeof(tone));
+		}
+		printf("SWEET AUDIO: startup 440 Hz chime sent (done %u)\n", asm_play_done);
+	}
 }
 
 /*
@@ -3099,6 +3516,9 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 	}
 	if (audio_step >= 12) {
 		audio_asm_route();
+	}
+	if (audio_step >= 13) {
+		audio_dev_start();
 	}
 
 	printf("SWEET AUDIO: probe done (lavaud=%u)\n", audio_step);

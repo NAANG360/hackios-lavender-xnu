@@ -3181,12 +3181,16 @@ wlan_glink_poll(unsigned ms)
 
 		if (d0 != g_last_desc[0] || d1 != g_last_desc[1] ||
 		    d2 != g_last_desc[2] || d3 != g_last_desc[3]) {
+			static uint32_t desc_log_cnt;
 			g_last_desc[0] = d0;
 			g_last_desc[1] = d1;
 			g_last_desc[2] = d2;
 			g_last_desc[3] = d3;
-			printf("SWEET WLAN: t=%u desc tx %x/%x rx %x/%x\n",
-			    ms, d0, d1, d2, d3);
+			if (!wlan_tftp_active() || (desc_log_cnt & 0xffu) == 0) {
+				printf("SWEET WLAN: t=%u desc tx %x/%x rx %x/%x\n",
+				    ms, d0, d1, d2, d3);
+			}
+			desc_log_cnt++;
 		}
 	}
 	/* Re-ring while the remote has not answered: it may have missed the
@@ -4005,6 +4009,9 @@ anoc2_smmu_identity(uint32_t sid, uint32_t mask, const char *name)
 	for (uint32_t i = 0; i < nsmr && i < 128u; i++) {
 		smr = r32(s, 0x800u + 4u * i);
 		s2cr = r32(s, 0xC00u + 4u * i);
+		if ((smr >> 31) != 0) {
+			printf("SWEET WLAN: anoc2 SMR[%u]=%08x S2CR=%08x\n", i, smr, s2cr);
+		}
 		if ((smr >> 31) != 0 && smmu_sid_match(smr, sid, mask)) {
 			slot = i;
 		} else if ((smr >> 31) == 0 && slot == ~0u) {
@@ -4014,18 +4021,44 @@ anoc2_smmu_identity(uint32_t sid, uint32_t mask, const char *name)
 			used |= 1ull << (s2cr & 0x3Fu);
 		}
 	}
-	for (uint32_t i = 4; i < ncb && i < 64u; i++) {
-		if ((used & (1ull << i)) == 0) {
-			cb = i;
+	if (slot == ~0u) {
+		printf("SWEET WLAN: anoc2 smmu no free SMR (nsmr %u)\n", nsmr);
+		return false;
+	}
+	/*
+	 * 0732: Try S2CR BYPASS (TYPE=1, 0x00010000) first so we never touch
+	 * TZ/XPU-locked low context banks (CB4 wedged the bus on SDM660).
+	 */
+	w32(s, 0xC00u + 4u * slot, (1u << 16));
+	w32(s, 0x800u + 4u * slot, (1u << 31) | (mask << 16) | sid);
+	w32(s, 0x70u, 0u);
+	for (n = 0; n < 100000u && (r32(s, 0x74u) & 1u) != 0; n++) {
+		delay(1);
+	}
+	smr = r32(s, 0x800u + 4u * slot);
+	s2cr = r32(s, 0xC00u + 4u * slot);
+	if ((smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) &&
+	    ((s2cr >> 16) & 3u) == 1u) {
+		printf("SWEET WLAN: anoc2 %s BYPASS (sid %x mask %x) SMR%u: SMR %08x S2CR %08x -> OK\n",
+		    name, sid, mask, slot, smr, s2cr);
+		return true;
+	}
+	printf("SWEET WLAN: anoc2 %s bypass readback SMR %08x S2CR %08x, trying top CB\n",
+	    name, smr, s2cr);
+	for (int32_t i = (int32_t)(ncb < 64u ? ncb : 64u) - 1; i >= 4; i--) {
+		if ((used & (1ull << (uint32_t)i)) == 0) {
+			cb = (uint32_t)i;
 			break;
 		}
 	}
-	if (slot == ~0u || cb == ~0u || (uint64_t)(npage + cb + 1u) * psize > ANOC2_SIZE) {
-		printf("SWEET WLAN: anoc2 smmu no free SMR/CB (slot %u cb %u)\n", slot, cb);
+	if (cb == ~0u || (uint64_t)(npage + cb + 1u) * psize > ANOC2_SIZE) {
+		printf("SWEET WLAN: anoc2 smmu no free CB (slot %u cb %u)\n", slot, cb);
 		return false;
 	}
 	gr1 = s + psize;
 	cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
+	printf("SWEET WLAN: anoc2 programming CB%u at off %#llx\n",
+	    cb, (unsigned long long)((uint64_t)npage * psize + (uint64_t)cb * psize));
 	w32(cbp, 0x58u, 0xFFFFFFFFu);
 	w32(cbp, 0x20u, 0u);
 	w32(cbp, 0x24u, 0u);
