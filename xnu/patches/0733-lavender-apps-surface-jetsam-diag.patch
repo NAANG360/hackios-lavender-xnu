@@ -1,0 +1,134 @@
+From: port_ios lavender
+Subject: [PATCH 0733] lavender: fix MobilePhone/MobileSlideShow white screen (RGhA/w30r surfaces, 8-bpe blit, Jetsam lift)
+
+1. iokit/Kernel/arm/SweetSurface.cpp:
+   - Infer bytesPerElement=8 for 16-bit half-float 'RGhA' surfaces and 4 for
+     10-bit 'w30r'/'l10r' wide-color surfaces when omitted by Photos/Dialer.
+   - Always log surface creations from MobilePhone and MobileSlideShow.
+2. iokit/Kernel/arm/SweetFramebuffer.cpp:
+   - Support blitting 8-bpe ('RGhA') surfaces in present() via half-float to
+     BGRA8 conversion instead of silently dropping non-4-bpe layers.
+3. bsd/kern/kern_memorystatus.c:
+   - Lift fatal Jetsam memory limits for SpringBoard, MobilePhone,
+     MobileSlideShow, assetsd, and mediaserverd alongside backboardd.
+---
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -386,7 +386,15 @@
+ 	s->elementWidth = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementWidth", 1);
+ 	s->elementHeight = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementHeight", 1);
+ 	s->pixelFormat = sweet_dict_u32(props, "IOSurfacePixelFormat", 0);
+-	if (s->pixelFormat == 0x77333072u && s->bytesPerElement == 0) {
++	/*
++	 * 0733: Infer bytesPerElement for wide-color / half-float / 10-bit formats
++	 * used by Photos (MobileSlideShow) and Dialer (MobilePhone) when omitted.
++	 */
++	if (s->pixelFormat == 0x52476841u &&
++	    props->getObject("IOSurfaceBytesPerElement") == NULL) { /* 'RGhA' RGBA16F */
++		s->bytesPerElement = 8;
++	} else if ((s->pixelFormat == 0x77333072u || s->pixelFormat == 0x6c313072u) &&
++	    s->bytesPerElement == 0) { /* 'w30r' / 'l10r' */
+ 		s->bytesPerElement = 4;
+ 	}
+ 	s->cacheMode = sweet_dict_u32(props, "IOSurfaceCacheMode", 0);
+@@ -902,13 +910,17 @@
+ 			}
+ 		}
+ 	}
+-	if (ret != kIOReturnSuccess || sweet_surface_creates_logged < 64) {
++	{
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+-		sweet_surface_creates_logged++;
+-		IOLog("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u -> 0x%x\n",
+-		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
+-		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
++		bool trace_app = (strcmp(name, "MobilePhone") == 0 ||
++		    strcmp(name, "MobileSlideShow") == 0);
++		if (ret != kIOReturnSuccess || sweet_surface_creates_logged < 64 || trace_app) {
++			sweet_surface_creates_logged++;
++			IOLog("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u -> 0x%x\n",
++			    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
++			    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
++		}
+ 	}
+ 	props->release();
+ 	if (ret != kIOReturnSuccess) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1309,7 +1309,7 @@
+ 			h = (int32_t)fHeight - dy;
+ 		}
+ 		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
+-		    (uint64_t)(sx + w) * 4;
++		    (uint64_t)(sx + w) * bpe;
+ 		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
+ 		    s->memory == NULL || last > s->memory->getLength()) {
+ 			src = 0;
+@@ -1352,6 +1352,34 @@
+ 					memcpy((void *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 					    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 					    (size_t)w * 4);
++				}
++			}
++		} else if (src != 0 && bpe == 8) {
++			/* 0733: Convert 16-bit half-float RGBA ('RGhA') layers to BGRA8 instead of dropping them. */
++			for (int32_t y = 0; y < h; y++) {
++				const uint16_t *sp = (const uint16_t *)(src + s->offset +
++				    (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 8);
++				uint8_t *dp = dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4;
++				for (int32_t x = 0; x < w; x++) {
++					uint8_t ch[4];
++					for (int c = 0; c < 4; c++) {
++						uint16_t h16 = sp[x * 4 + c];
++						int sign = (h16 >> 15) & 1;
++						int exp = (h16 >> 10) & 0x1f;
++						int mant = h16 & 0x3ff;
++						int v = 0;
++						if (!sign && exp >= 15) {
++							v = 255;
++						} else if (!sign && exp >= 7) {
++							v = ((1024 + mant) >> (17 - exp));
++							if (v > 255) v = 255;
++						}
++						ch[c] = (uint8_t)v;
++					}
++					dp[x * 4 + 0] = ch[2]; /* B */
++					dp[x * 4 + 1] = ch[1]; /* G */
++					dp[x * 4 + 2] = ch[0]; /* R */
++					dp[x * 4 + 3] = ch[3]; /* A */
+ 				}
+ 			}
+ 		}
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -2371,7 +2371,12 @@ memorystatus_update(proc_t p, int priority, uint64_t user_data, boolean_t is_ass
+ 	 * Mesa freedreno inside backboardd exceeds stock iPhone X Jetsam limits;
+ 	 * lift backboardd's memory limit so GPU composition does not crash-loop it.
+ 	 */
+-	if (update_memlimit && strcmp(p->p_name, "backboardd") == 0) {
++	if (update_memlimit && (strcmp(p->p_name, "backboardd") == 0 ||
++	    strcmp(p->p_name, "SpringBoard") == 0 ||
++	    strcmp(p->p_name, "MobilePhone") == 0 ||
++	    strcmp(p->p_name, "MobileSlideShow") == 0 ||
++	    strcmp(p->p_name, "assetsd") == 0 ||
++	    strcmp(p->p_name, "mediaserverd") == 0)) {
+ 		memlimit_active = memlimit_inactive = -1;
+ 		memlimit_active_is_fatal = memlimit_inactive_is_fatal = FALSE;
+ 	}
+@@ -7695,7 +7700,12 @@ memorystatus_set_memlimit_properties_internal(proc_t p, memorystatus_memlimit_pr
+ {
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+-	if (strcmp(p->p_name, "backboardd") == 0) {
++	if (strcmp(p->p_name, "backboardd") == 0 ||
++	    strcmp(p->p_name, "SpringBoard") == 0 ||
++	    strcmp(p->p_name, "MobilePhone") == 0 ||
++	    strcmp(p->p_name, "MobileSlideShow") == 0 ||
++	    strcmp(p->p_name, "assetsd") == 0 ||
++	    strcmp(p->p_name, "mediaserverd") == 0) {
+ 		p_entry->memlimit_active = p_entry->memlimit_inactive = -1;
+ 		p_entry->memlimit_active_attr = p_entry->memlimit_inactive_attr = 0;
+ 	}

@@ -346,6 +346,27 @@ jobs:
           done
           ls -la out/kdk-libs
 
+      - name: Build iOS AudioServer HAL plug-in (LavenderAudio.driver)
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/audio-hal/LavenderAudio.driver"
+          mkdir -p "$OUT"
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -O2 -Wall -dynamiclib \
+            -o "$OUT/LavenderAudio" \
+            userland/audio/lavender_audio_hal.c \
+            -framework CoreFoundation
+          cp userland/audio/Info.plist "$OUT/Info.plist"
+          codesign --force --sign - "$OUT/LavenderAudio"
+          ls -lh "$OUT/LavenderAudio" "$OUT/Info.plist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lavender-audio-hal
+          path: ${{ runner.temp }}/audio-hal/LavenderAudio.driver
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Collect
         if: success()
         run: |
@@ -639,9 +660,19 @@ jobs:
           ls -lh "$RUNNER_TEMP/sweetgl/sweetgl.dylib"
 
       - name: Build and validate HFSX userdata image
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          bash tools/build-ios-root-linux.sh "$IPSW_PATH" "$RUNNER_TEMP/ios-root" "${{ inputs.userdata_size_mib || '22208' }}" "${SWEETGL_DYLIB:-}"
+          AUDIO_HAL_DIR=""
+          HAL_RUN_ID="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=lavender-audio-hal&per_page=10" --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | reverse | .[0].workflow_run.id // empty' || true)"
+          if [ -n "$HAL_RUN_ID" ]; then
+            mkdir -p "$RUNNER_TEMP/audio-hal"
+            if gh run download "$HAL_RUN_ID" --repo "$GITHUB_REPOSITORY" --name lavender-audio-hal --dir "$RUNNER_TEMP/audio-hal"; then
+              AUDIO_HAL_DIR="$RUNNER_TEMP/audio-hal"
+            fi
+          fi
+          bash tools/build-ios-root-linux.sh "$IPSW_PATH" "$RUNNER_TEMP/ios-root" "${{ inputs.userdata_size_mib || '22208' }}" "${SWEETGL_DYLIB:-}" "$AUDIO_HAL_DIR"
           test -s "$RUNNER_TEMP/ios-root/ios16-root.simg.zst"
           test -s "$RUNNER_TEMP/ios-root/root-manifest.json"
           cat "$RUNNER_TEMP/ios-root/root-manifest.json"

@@ -1309,7 +1309,7 @@ AppleCLCD::present(const uint8_t *rec)
 			h = (int32_t)fHeight - dy;
 		}
 		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
-		    (uint64_t)(sx + w) * 4;
+		    (uint64_t)(sx + w) * bpe;
 		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
 		    s->memory == NULL || last > s->memory->getLength()) {
 			src = 0;
@@ -1352,6 +1352,34 @@ AppleCLCD::present(const uint8_t *rec)
 					memcpy((void *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
 					    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
 					    (size_t)w * 4);
+				}
+			}
+		} else if (src != 0 && bpe == 8) {
+			/* 0733: Convert 16-bit half-float RGBA ('RGhA') layers to BGRA8 instead of dropping them. */
+			for (int32_t y = 0; y < h; y++) {
+				const uint16_t *sp = (const uint16_t *)(src + s->offset +
+				    (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 8);
+				uint8_t *dp = dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4;
+				for (int32_t x = 0; x < w; x++) {
+					uint8_t ch[4];
+					for (int c = 0; c < 4; c++) {
+						uint16_t h16 = sp[x * 4 + c];
+						int sign = (h16 >> 15) & 1;
+						int exp = (h16 >> 10) & 0x1f;
+						int mant = h16 & 0x3ff;
+						int v = 0;
+						if (!sign && exp >= 15) {
+							v = 255;
+						} else if (!sign && exp >= 7) {
+							v = ((1024 + mant) >> (17 - exp));
+							if (v > 255) v = 255;
+						}
+						ch[c] = (uint8_t)v;
+					}
+					dp[x * 4 + 0] = ch[2]; /* B */
+					dp[x * 4 + 1] = ch[1]; /* G */
+					dp[x * 4 + 2] = ch[0]; /* R */
+					dp[x * 4 + 3] = ch[3]; /* A */
 				}
 			}
 		}

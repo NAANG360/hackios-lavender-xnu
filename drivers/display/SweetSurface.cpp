@@ -386,7 +386,15 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
 	s->elementWidth = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementWidth", 1);
 	s->elementHeight = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementHeight", 1);
 	s->pixelFormat = sweet_dict_u32(props, "IOSurfacePixelFormat", 0);
-	if (s->pixelFormat == 0x77333072u && s->bytesPerElement == 0) {
+	/*
+	 * 0733: Infer bytesPerElement for wide-color / half-float / 10-bit formats
+	 * used by Photos (MobileSlideShow) and Dialer (MobilePhone) when omitted.
+	 */
+	if (s->pixelFormat == 0x52476841u &&
+	    props->getObject("IOSurfaceBytesPerElement") == NULL) { /* 'RGhA' RGBA16F */
+		s->bytesPerElement = 8;
+	} else if ((s->pixelFormat == 0x77333072u || s->pixelFormat == 0x6c313072u) &&
+	    s->bytesPerElement == 0) { /* 'w30r' / 'l10r' */
 		s->bytesPerElement = 4;
 	}
 	s->cacheMode = sweet_dict_u32(props, "IOSurfaceCacheMode", 0);
@@ -902,13 +910,17 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 			}
 		}
 	}
-	if (ret != kIOReturnSuccess || sweet_surface_creates_logged < 64) {
+	{
 		char name[32];
 		proc_selfname(name, sizeof(name));
-		sweet_surface_creates_logged++;
-		IOLog("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u -> 0x%x\n",
-		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
-		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
+		bool trace_app = (strcmp(name, "MobilePhone") == 0 ||
+		    strcmp(name, "MobileSlideShow") == 0);
+		if (ret != kIOReturnSuccess || sweet_surface_creates_logged < 64 || trace_app) {
+			sweet_surface_creates_logged++;
+			IOLog("SWEET SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u -> 0x%x\n",
+			    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
+			    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
+		}
 	}
 	props->release();
 	if (ret != kIOReturnSuccess) {

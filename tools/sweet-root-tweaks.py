@@ -87,6 +87,18 @@ def containers(root):
             os.chown(d, uid, uid)
             os.chmod(d, 0o755)
             print('mkdir', d)
+    # Pre-create mobile Media/DCIM and PhotoData so assetsd / MobileSlideShow
+    # can initialize Photos.sqlite instead of hanging on a white screen.
+    for rel in ('private/var/mobile/Media',
+                'private/var/mobile/Media/DCIM',
+                'private/var/mobile/Media/PhotoData',
+                'private/var/mobile/Media/PhotoData/CPLAssets'):
+        d = os.path.join(root, rel)
+        if not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+            os.chown(d, MOBILE, MOBILE)
+            os.chmod(d, 0o755)
+            print('mkdir', d)
 
 
 def find_container(root, kind, identifier):

@@ -4,6 +4,7 @@ IPSW="$(realpath "${1:?usage: build-ios-root-linux.sh iPhone10,3_16.7.16.ipsw OU
 OUT="$(mkdir -p "${2:?output directory required}" && cd "$2" && pwd)"
 SIZE_MIB="${3:-22208}"
 SWEETGL_DYLIB="${4:-${SWEETGL_DYLIB:-}}"
+AUDIO_HAL_DIR="${5:-${AUDIO_HAL_DIR:-}}"
 LOGICAL_BYTES=$((SIZE_MIB * 1024 * 1024))
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 EXTRACT="$OUT/extracted"
@@ -62,6 +63,13 @@ if [ -d "$ROOT/resources/gpu-firmware" ]; then
     sudo install -m 0644 -o 0 -g 0 "$ROOT/resources/gpu-firmware/$f" "$MNT/usr/share/firmware/lavender/gpu/$f"
   done
   ls -lh "$MNT/usr/share/firmware/lavender/gpu/"
+fi
+if [ -n "$AUDIO_HAL_DIR" ] && [ -d "$AUDIO_HAL_DIR" ]; then
+  sudo mkdir -p "$MNT/Library/Audio/Plug-Ins/HAL/LavenderAudio.driver"
+  sudo cp -a "$AUDIO_HAL_DIR/." "$MNT/Library/Audio/Plug-Ins/HAL/LavenderAudio.driver/"
+  sudo chown -R 0:0 "$MNT/Library/Audio/Plug-Ins/HAL/LavenderAudio.driver"
+  sudo chmod 0755 "$MNT/Library/Audio/Plug-Ins/HAL/LavenderAudio.driver/LavenderAudio"
+  echo "Installed /Library/Audio/Plug-Ins/HAL/LavenderAudio.driver"
 fi
 sudo python3 "$ROOT/tools/sweet-root-tweaks.py" "$MNT"
 sync
