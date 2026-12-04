@@ -4965,6 +4965,43 @@ santoni_sdhci_write_log_blocks(uint64_t lba, uint32_t count, const void *buf)
 	return error;
 }
 
+/*
+ * 0734: Fixed SYSTEM+16MiB (sector 32768) slot for single-file LAVUPD01 (.upd)
+ * rootfs updates. Safely past the 4 MiB SANTONILOG1 ring (sectors 0..8192).
+ * Writes are fenced strictly to the single 512-byte header sector to mark
+ * LAVDONE1 after successful application.
+ */
+#define LAV_UPD_SYS_SECTOR_OFF  32768ULL
+
+int santoni_sys_upd_info(uint64_t *first_lba, uint64_t *nblocks);
+int santoni_sys_upd_mark_done(const void *sector0);
+
+int
+santoni_sys_upd_info(uint64_t *first_lba, uint64_t *nblocks)
+{
+	if (!se.ready || !se.log_ok || se.sys_nblocks <= LAV_UPD_SYS_SECTOR_OFF + 16ULL) {
+		return ENXIO;
+	}
+	*first_lba = se.sys_first_block + LAV_UPD_SYS_SECTOR_OFF;
+	*nblocks = se.sys_nblocks - LAV_UPD_SYS_SECTOR_OFF;
+	return 0;
+}
+
+int
+santoni_sys_upd_mark_done(const void *sector0)
+{
+	uint64_t lba = se.sys_first_block + LAV_UPD_SYS_SECTOR_OFF;
+	if (!se.ready || !se.log_ok || se.sys_nblocks <= LAV_UPD_SYS_SECTOR_OFF + 16ULL ||
+	    lba > UINT32_MAX) {
+		return EPERM;
+	}
+	lck_mtx_lock(&santoni_sdhci_lock);
+	int error = sdhci_write_pio((uint32_t)lba, 1, sector0);
+	lck_mtx_unlock(&santoni_sdhci_lock);
+	return error;
+}
+
+
 static int
 santoni_sdhci_open(__unused dev_t dev, int flags, __unused int devtype,
     __unused struct proc *p)
