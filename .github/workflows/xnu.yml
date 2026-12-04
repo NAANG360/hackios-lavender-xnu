@@ -367,6 +367,29 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Build single-file .upd update blob (lavender-0733-update.upd)
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/audio-hal/LavenderAudio.driver"
+          mkdir -p "$RUNNER_TEMP/upd-out"
+          python3 tools/mkupd.py \
+            -o "$RUNNER_TEMP/upd-out/lavender-0733-update.upd" \
+            --mkdir /private/var/mobile/Media:501:501:0755 \
+            --mkdir /private/var/mobile/Media/DCIM:501:501:0755 \
+            --mkdir /private/var/mobile/Media/PhotoData:501:501:0755 \
+            --mkdir /private/var/mobile/Media/PhotoData/CPLAssets:501:501:0755 \
+            --mkdir /Library/Audio/Plug-Ins/HAL/LavenderAudio.driver:0:0:0755 \
+            --write "$OUT/LavenderAudio:/Library/Audio/Plug-Ins/HAL/LavenderAudio.driver/LavenderAudio:0:0:0755" \
+            --write "$OUT/Info.plist:/Library/Audio/Plug-Ins/HAL/LavenderAudio.driver/Info.plist:0:0:0644"
+          ls -lh "$RUNNER_TEMP/upd-out/lavender-0733-update.upd"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lavender-0733-update-upd
+          path: ${{ runner.temp }}/upd-out/lavender-0733-update.upd
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Collect
         if: success()
         run: |

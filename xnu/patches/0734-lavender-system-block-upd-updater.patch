@@ -1,0 +1,474 @@
+From: port_ios lavender
+Subject: [PATCH 0734] lavender: automatic single-.upd rootfs updater from SYSTEM+16MiB
+
+Adds a built-in boot-time rootfs updater so system files, Audio HAL plug-ins,
+and directories can be updated by dd'ing a single LAVUPD01 .upd file to the
+SYSTEM partition at offset 16 MiB (bs=1M seek=16, sector 32768 — safely past
+the 4 MiB SANTONILOG1 ring at sectors 0..8192):
+
+1. bsd/dev/santoni_sdhci.c: expose santoni_sys_upd_info() and fenced 1-sector
+   santoni_sys_upd_mark_done() for SYSTEM + 32768 sectors.
+2. bsd/dev/lavender_upd.c + bsd/conf/files: verify LAVUPD01 header and IEEE
+   CRC-32, apply MKDIR / WRITE / DELETE entries with uid/gid/mode to the R/W
+   HFSX root volume, sync HFSX, and mark sector 0 as LAVDONE1.
+3. bsd/kern/bsd_init.c: invoke lavender_upd_apply() right after rootvnode is
+   mounted and before /sbin/launchd spawns userland daemons.
+---
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -118,6 +118,7 @@
+ bsd/dev/lavender_net.c			standard
+ bsd/dev/lavender_sta.c			standard
+ bsd/dev/lavender_apple80211.c			standard
++bsd/dev/lavender_upd.c				standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -4005,6 +4005,42 @@
+ 	return error;
+ }
+
++/*
++ * 0734: Fixed SYSTEM+16MiB (sector 32768) slot for single-file LAVUPD01 (.upd)
++ * rootfs updates. Safely past the 4 MiB SANTONILOG1 ring (sectors 0..8192).
++ * Writes are fenced strictly to the single 512-byte header sector to mark
++ * LAVDONE1 after successful application.
++ */
++#define LAV_UPD_SYS_SECTOR_OFF  32768ULL
++
++int santoni_sys_upd_info(uint64_t *first_lba, uint64_t *nblocks);
++int santoni_sys_upd_mark_done(const void *sector0);
++
++int
++santoni_sys_upd_info(uint64_t *first_lba, uint64_t *nblocks)
++{
++	if (!se.ready || !se.log_ok || se.sys_nblocks <= LAV_UPD_SYS_SECTOR_OFF + 16ULL) {
++		return ENXIO;
++	}
++	*first_lba = se.sys_first_block + LAV_UPD_SYS_SECTOR_OFF;
++	*nblocks = se.sys_nblocks - LAV_UPD_SYS_SECTOR_OFF;
++	return 0;
++}
++
++int
++santoni_sys_upd_mark_done(const void *sector0)
++{
++	uint64_t lba = se.sys_first_block + LAV_UPD_SYS_SECTOR_OFF;
++	if (!se.ready || !se.log_ok || se.sys_nblocks <= LAV_UPD_SYS_SECTOR_OFF + 16ULL ||
++	    lba > UINT32_MAX) {
++		return EPERM;
++	}
++	lck_mtx_lock(&santoni_sdhci_lock);
++	int error = sdhci_write_pio((uint32_t)lba, 1, sector0);
++	lck_mtx_unlock(&santoni_sdhci_lock);
++	return error;
++}
++
+ static int
+ santoni_sdhci_open(__unused dev_t dev, int flags, __unused int devtype,
+     __unused struct proc *p)
+diff --git a/bsd/dev/lavender_upd.c b/bsd/dev/lavender_upd.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/lavender_upd.c
+@@ -0,0 +1,380 @@
++/*
++ * Lavender boot-time rootfs updater (.upd on SYSTEM partition).
++ *
++ * Flash a single .upd file (built by tools/mkupd.py) to the SYSTEM partition
++ * at offset 16 MiB (bs=1M seek=16, sector 32768 — past the 4 MiB SANTONILOG1
++ * console ring at sectors 0..8192):
++ *
++ *   dd if=lavender-0733-update.upd of=/dev/block/by-name/system bs=1M seek=16 conv=notrunc
++ *
++ * On the next boot, after emmcroot0 (HFSX) mounts R/W and before launchd
++ * starts, lavender_upd_apply() verifies the LAVUPD01 header + IEEE CRC-32,
++ * applies every MKDIR / WRITE / DELETE entry directly to the root volume,
++ * and rewrites sector 0's magic to LAVDONE1 so the update runs exactly once.
++ */
++
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/fcntl.h>
++#include <sys/namei.h>
++#include <sys/proc.h>
++#include <sys/stat.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/mount.h>
++#include <vm/vm_kern.h>
++#include <libkern/libkern.h>
++
++extern int santoni_emmc_read(uint64_t lba, uint32_t count, void *buf);
++extern int santoni_sys_upd_info(uint64_t *first_lba, uint64_t *nblocks);
++extern int santoni_sys_upd_mark_done(const void *sector0);
++
++void lavender_upd_apply(void);
++
++#define LAV_UPD_SECTOR_SIZE     512u
++#define LAV_UPD_HDR_SIZE        64u
++#define LAV_UPD_MAX_BYTES       (16u << 20)
++#define LAV_UPD_READ_SECTORS    64u     /* 32 KiB per eMMC read */
++
++#define LAV_UPD_OP_MKDIR        1u
++#define LAV_UPD_OP_WRITE        2u
++#define LAV_UPD_OP_DELETE       3u
++
++struct lav_upd_hdr {
++	char     magic[8];
++	uint32_t version;
++	uint32_t count;
++	uint32_t total_bytes;
++	uint32_t crc32;
++	uint8_t  pad[40];
++} __attribute__((packed));
++
++struct lav_upd_ent {
++	uint32_t op;
++	uint32_t mode;
++	uint32_t uid;
++	uint32_t gid;
++	uint32_t path_len;
++	uint32_t data_len;
++} __attribute__((packed));
++
++static uint32_t
++upd_crc32(const uint8_t *buf, uint32_t len)
++{
++	uint32_t crc = 0xffffffffu;
++
++	for (uint32_t i = 0; i < len; i++) {
++		crc ^= buf[i];
++		for (int b = 0; b < 8; b++) {
++			crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)(-(int32_t)(crc & 1u)));
++		}
++	}
++	return ~crc;
++}
++
++static int
++upd_read_range(uint64_t start_lba, uint32_t nsectors, uint8_t *dst)
++{
++	uint32_t done = 0;
++
++	while (done < nsectors) {
++		uint32_t chunk = nsectors - done;
++		if (chunk > LAV_UPD_READ_SECTORS) {
++			chunk = LAV_UPD_READ_SECTORS;
++		}
++		int err = EIO;
++		for (int attempt = 0; attempt < 4; attempt++) {
++			err = santoni_emmc_read(start_lba + done, chunk,
++			    dst + (size_t)done * LAV_UPD_SECTOR_SIZE);
++			if (err == 0) {
++				break;
++			}
++		}
++		if (err != 0) {
++			return err;
++		}
++		done += chunk;
++	}
++	return 0;
++}
++
++static int
++upd_set_attrs(vnode_t vp, uint32_t uid, uint32_t gid, uint32_t mode,
++    vfs_context_t ctx)
++{
++	struct vnode_attr va;
++
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_uid, (uid_t)uid);
++	VATTR_SET(&va, va_gid, (gid_t)gid);
++	VATTR_SET(&va, va_mode, (mode_t)(mode & 07777u));
++	return vnode_setattr(vp, &va, ctx);
++}
++
++static int
++upd_mkdir_one(const char *path, uint32_t uid, uint32_t gid, uint32_t mode,
++    vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	struct nameidata nd;
++	struct vnode_attr va;
++	int err;
++
++	if (vnode_lookup(path, 0, &vp, ctx) == 0 && vp != NULLVP) {
++		(void)upd_set_attrs(vp, uid, gid, mode, ctx);
++		vnode_put(vp);
++		return 0;
++	}
++
++	NDINIT(&nd, CREATE, OP_MKDIR, LOCKPARENT, UIO_SYSSPACE,
++	    CAST_USER_ADDR_T(path), ctx);
++	err = namei(&nd);
++	if (err != 0) {
++		return err;
++	}
++	if (nd.ni_vp != NULLVP) {
++		(void)upd_set_attrs(nd.ni_vp, uid, gid, mode, ctx);
++		vnode_put(nd.ni_vp);
++		if (nd.ni_dvp != NULLVP) {
++			vnode_put(nd.ni_dvp);
++		}
++		nameidone(&nd);
++		return 0;
++	}
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_type, VDIR);
++	VATTR_SET(&va, va_mode, (mode_t)(mode & 07777u));
++	VATTR_SET(&va, va_uid, (uid_t)uid);
++	VATTR_SET(&va, va_gid, (gid_t)gid);
++	err = VNOP_MKDIR(nd.ni_dvp, &vp, &nd.ni_cnd, &va, ctx);
++	if (nd.ni_dvp != NULLVP) {
++		vnode_put(nd.ni_dvp);
++	}
++	nameidone(&nd);
++	if (err == 0 && vp != NULLVP) {
++		(void)upd_set_attrs(vp, uid, gid, mode, ctx);
++		vnode_put(vp);
++	} else if (err == EEXIST) {
++		err = 0;
++	}
++	return err;
++}
++
++static void
++upd_mkdir_parents(const char *path, vfs_context_t ctx)
++{
++	char tmp[512];
++	size_t len = strlcpy(tmp, path, sizeof(tmp));
++
++	if (len == 0 || len >= sizeof(tmp)) {
++		return;
++	}
++	for (size_t i = 1; i < len; i++) {
++		if (tmp[i] == '/') {
++			tmp[i] = '\0';
++			(void)upd_mkdir_one(tmp, 0, 0, 0755, ctx);
++			tmp[i] = '/';
++		}
++	}
++}
++
++static int
++upd_write_file(const char *path, uint32_t uid, uint32_t gid, uint32_t mode,
++    const uint8_t *data, uint32_t data_len, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	uint32_t off = 0;
++	int err;
++
++	upd_mkdir_parents(path, ctx);
++	err = vnode_open(path, O_CREAT | O_TRUNC | FWRITE,
++	    (int)(mode & 07777u), 0, &vp, ctx);
++	if (err != 0) {
++		return err;
++	}
++	while (off < data_len) {
++		uint32_t chunk = data_len - off;
++		int resid = 0;
++		if (chunk > 65536u) {
++			chunk = 65536u;
++		}
++		err = vn_rdwr(UIO_WRITE, vp,
++		    (caddr_t)(uintptr_t)(data + off), (int)chunk,
++		    (off_t)off, UIO_SYSSPACE, IO_SYNC,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (err != 0) {
++			break;
++		}
++		off += chunk - (uint32_t)resid;
++		if (resid != 0) {
++			err = EIO;
++			break;
++		}
++	}
++	if (err == 0) {
++		(void)upd_set_attrs(vp, uid, gid, mode, ctx);
++	}
++	(void)vnode_close(vp, FWRITE, ctx);
++	return err;
++}
++
++static int
++upd_delete_path(const char *path, vfs_context_t ctx)
++{
++	struct nameidata nd;
++	int err;
++
++	NDINIT(&nd, DELETE, OP_UNLINK, LOCKPARENT, UIO_SYSSPACE,
++	    CAST_USER_ADDR_T(path), ctx);
++	err = namei(&nd);
++	if (err == ENOENT) {
++		return 0;
++	}
++	if (err != 0) {
++		return err;
++	}
++	if (nd.ni_vp != NULLVP) {
++		if (vnode_isdir(nd.ni_vp)) {
++			err = VNOP_RMDIR(nd.ni_dvp, nd.ni_vp, &nd.ni_cnd, ctx);
++		} else {
++			err = VNOP_REMOVE(nd.ni_dvp, nd.ni_vp, &nd.ni_cnd, 0, ctx);
++		}
++		vnode_put(nd.ni_vp);
++	}
++	if (nd.ni_dvp != NULLVP) {
++		vnode_put(nd.ni_dvp);
++	}
++	nameidone(&nd);
++	return err;
++}
++
++void
++lavender_upd_apply(void)
++{
++	uint64_t upd_lba = 0, upd_max_sec = 0;
++	uint8_t sec0[LAV_UPD_SECTOR_SIZE];
++	struct lav_upd_hdr hdr;
++	uint32_t nsectors, alloc_sz, off, applied = 0, failed = 0;
++	vm_offset_t buf_va = 0;
++	uint8_t *buf;
++	vfs_context_t ctx;
++	int err;
++
++	if (santoni_sys_upd_info(&upd_lba, &upd_max_sec) != 0) {
++		return;
++	}
++	if (santoni_emmc_read(upd_lba, 1, sec0) != 0) {
++		return;
++	}
++	memcpy(&hdr, sec0, sizeof(hdr));
++	if (memcmp(hdr.magic, "LAVDONE1", 8) == 0) {
++		printf("LAVENDER UPD: SYSTEM+16MiB already applied (LAVDONE1)\n");
++		return;
++	}
++	if (memcmp(hdr.magic, "LAVUPD01", 8) != 0) {
++		return;
++	}
++	if (hdr.version != 1 || hdr.total_bytes < LAV_UPD_HDR_SIZE ||
++	    hdr.total_bytes > LAV_UPD_MAX_BYTES) {
++		printf("LAVENDER UPD: invalid header (v%u total=%u)\n",
++		    hdr.version, hdr.total_bytes);
++		return;
++	}
++	nsectors = (hdr.total_bytes + LAV_UPD_SECTOR_SIZE - 1u) / LAV_UPD_SECTOR_SIZE;
++	if ((uint64_t)nsectors > upd_max_sec) {
++		printf("LAVENDER UPD: payload %u sectors exceeds SYSTEM window\n",
++		    nsectors);
++		return;
++	}
++	alloc_sz = nsectors * LAV_UPD_SECTOR_SIZE;
++	if (kmem_alloc(kernel_map, &buf_va, alloc_sz, KMA_DATA,
++	    VM_KERN_MEMORY_BSD) != KERN_SUCCESS) {
++		printf("LAVENDER UPD: kmem_alloc(%u) failed\n", alloc_sz);
++		return;
++	}
++	buf = (uint8_t *)buf_va;
++	err = upd_read_range(upd_lba, nsectors, buf);
++	if (err != 0) {
++		printf("LAVENDER UPD: eMMC read failed (%d)\n", err);
++		kmem_free(kernel_map, buf_va, alloc_sz);
++		return;
++	}
++	uint32_t calc = upd_crc32(buf + LAV_UPD_HDR_SIZE,
++	    hdr.total_bytes - LAV_UPD_HDR_SIZE);
++	if (calc != hdr.crc32) {
++		printf("LAVENDER UPD: CRC mismatch (got 0x%08x want 0x%08x)\n",
++		    calc, hdr.crc32);
++		kmem_free(kernel_map, buf_va, alloc_sz);
++		return;
++	}
++
++	printf("LAVENDER UPD: applying %u entries (%u bytes) from SYSTEM+16MiB (LBA 0x%llx)\n",
++	    hdr.count, hdr.total_bytes, (unsigned long long)upd_lba);
++
++	ctx = vfs_context_kernel();
++	off = LAV_UPD_HDR_SIZE;
++	for (uint32_t i = 0; i < hdr.count; i++) {
++		struct lav_upd_ent ent;
++		char path[512];
++
++		if (off + sizeof(ent) > hdr.total_bytes) {
++			printf("LAVENDER UPD: truncated entry %u\n", i);
++			failed++;
++			break;
++		}
++		memcpy(&ent, buf + off, sizeof(ent));
++		off += (uint32_t)sizeof(ent);
++		if (ent.path_len == 0 || ent.path_len >= sizeof(path) ||
++		    off + ent.path_len + ent.data_len > hdr.total_bytes) {
++			printf("LAVENDER UPD: bad bounds on entry %u\n", i);
++			failed++;
++			break;
++		}
++		memcpy(path, buf + off, ent.path_len);
++		path[ent.path_len] = '\0';
++		const uint8_t *data = buf + off + ent.path_len;
++		off += ent.path_len + ent.data_len;
++		off = (off + 3u) & ~3u;
++
++		if (ent.op == LAV_UPD_OP_MKDIR) {
++			upd_mkdir_parents(path, ctx);
++			err = upd_mkdir_one(path, ent.uid, ent.gid, ent.mode, ctx);
++		} else if (ent.op == LAV_UPD_OP_WRITE) {
++			err = upd_write_file(path, ent.uid, ent.gid, ent.mode,
++			    data, ent.data_len, ctx);
++		} else if (ent.op == LAV_UPD_OP_DELETE) {
++			err = upd_delete_path(path, ctx);
++		} else {
++			err = EINVAL;
++		}
++		if (err == 0) {
++			applied++;
++			printf("LAVENDER UPD: [%u/%u] op=%u %s (%u B) ok\n",
++			    i + 1, hdr.count, ent.op, path, ent.data_len);
++		} else {
++			failed++;
++			printf("LAVENDER UPD: [%u/%u] op=%u %s FAILED (%d)\n",
++			    i + 1, hdr.count, ent.op, path, err);
++		}
++	}
++
++	if (rootvnode != NULLVP && vnode_mount(rootvnode) != NULL) {
++		(void)VFS_SYNC(vnode_mount(rootvnode), MNT_WAIT, ctx);
++	}
++
++	if (failed == 0) {
++		memcpy(sec0, "LAVDONE1", 8);
++		int merr = santoni_sys_upd_mark_done(sec0);
++		printf("LAVENDER UPD: applied %u/%u entries cleanly (mark LAVDONE1: %d)\n",
++		    applied, hdr.count, merr);
++	} else {
++		printf("LAVENDER UPD: finished with %u ok, %u failed (leaving LAVUPD01 pending)\n",
++		    applied, failed);
++	}
++	kmem_free(kernel_map, buf_va, alloc_sz);
++}
++
++#endif /* ARM64_BOARD_CONFIG_LAVENDER */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -940,6 +940,12 @@
+ 		}
+ 	}
+
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++	{
++		extern void lavender_upd_apply(void);
++		lavender_upd_apply();
++	}
++#endif
+
+ #if CONFIG_NETBOOT
+ 	if (netboot) {
