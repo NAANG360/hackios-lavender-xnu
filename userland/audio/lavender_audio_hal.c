@@ -11,6 +11,7 @@
  */
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreFoundation/CFPlugInCOM.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <math.h>
@@ -19,12 +20,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-typedef int32_t  OSStatus;
-typedef uint32_t UInt32;
-typedef uint64_t UInt64;
-typedef float    Float32;
-typedef double   Float64;
 typedef uint32_t AudioObjectID;
 typedef uint32_t AudioClassID;
 typedef uint32_t AudioObjectPropertySelector;

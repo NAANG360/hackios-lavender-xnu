@@ -119,7 +119,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  		memlimit_active = memlimit_inactive = -1;
  		memlimit_active_is_fatal = memlimit_inactive_is_fatal = FALSE;
  	}
-@@ -7695,7 +7700,12 @@ memorystatus_set_memlimit_properties_internal(proc_t p, memorystatus_memlimit_pr
+@@ -7695,6 +7700,11 @@ memorystatus_set_memlimit_properties_internal(proc_t p, memorystatus_memlimit_pr
  {
  #if defined(ARM64_BOARD_CONFIG_SWEET)
 -	if (strcmp(p->p_name, "backboardd") == 0) {
