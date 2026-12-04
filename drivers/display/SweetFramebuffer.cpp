@@ -1202,7 +1202,7 @@ AppleCLCD::present(const uint8_t *rec)
 			}
 			ldx -= fOffX;
 			ldy -= fOffY;
-			bool covers = ls->memory != NULL && ls->bytesPerElement == 4 &&
+			bool covers = ls != fSurface && ls->memory != NULL && ls->bytesPerElement == 4 &&
 			    ls->elementWidth == 1 && ls->elementHeight == 1 &&
 			    ldx <= 0 && ldy <= 0 &&
 			    ldx + lw >= (int32_t)fWidth && ldy + lh >= (int32_t)fHeight;
@@ -1250,12 +1250,14 @@ AppleCLCD::present(const uint8_t *rec)
 			    get32(a, 12), dx, dy, w, h);
 		}
 		/*
-		 * 0728: Only skip fSurface when dst IS fPixels (fFlip[0] == NULL).
-		 * With MDP5 double-buffering (fFlip[0] != NULL), dst is backBuffer(),
-		 * so skipping fSurface (Surface 1) flipped an untouched 2-frame-old
-		 * back buffer on every alternating frame.
+		 * 0731: Always skip fSurface (Surface 1, backed by frozen boot fPixels
+		 * at 0x9d400000). Under MDP5 double-buffering (fFlip[0] != NULL),
+		 * fPixels is never updated by present()/directPresent(), so blitting
+		 * fSurface overwrote backBuffer() with the stale boot console.
+		 * Excluding fSurface from fullCover above ensures dst is seeded from
+		 * fFlip[fFlipIdx] whenever a swap only submits fSurface.
 		 */
-		if (s == NULL || (s == fSurface && fFlip[0] == NULL)) {
+		if (s == NULL || s == fSurface) {
 			OSSafeReleaseNULL(s);
 			continue;
 		}

@@ -1,0 +1,163 @@
+From: port_ios lavender
+Subject: [PATCH 0731] lavender: pre-cache WLANMDSP.MBN across TFTP evictions and skip stale fSurface blits under MDP5 double-buffering
+
+Fixes the remaining Wi-Fi TFTP bring-up timeout and MDP5 double-buffer stale-frame glitch:
+1. bsd/dev/lavender_wlan.c:
+   - Add a persistent TFTP firmware RAM cache (t_cache_name / t_cache_ram /
+     t_cache_len) and wlan_tftp_precache() so large firmware files survive
+     tftp evict and RRQ retries without freeing and re-reading eMMC.
+   - Pre-cache WLANMDSP.MBN (3,859,712 bytes) right after modem READY and
+     before opening GLINK/TFTP so the first RRQ replies with OACK in ~1 ms
+     instead of blocking 2.55 s on FAT reads and missing the modem's 1000 ms
+     timeout twice.
+2. iokit/Kernel/arm/SweetFramebuffer.cpp:
+   - Exclude fSurface (Surface 1, frozen 0x9d400000 ABL carve-out) from
+     fullCover and always skip blitting fSurface in AppleCLCD::present() so
+     MDP5 double-buffering seeds backBuffer() from fFlip[fFlipIdx] instead of
+     flashing the stale boot console over the UI.
+---
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index 81ed603..2dc0a7b 100644
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -1219,6 +1219,10 @@ static uint8_t t_pkt[4 + TFTP_BLK];
+ static uint8_t t_wr[64 * 1024];
+ static uint32_t t_wr_len;
+ static char t_wr_name[64];
++/* 0731: Persistent firmware RAM cache — survives tftp evict / RRQ retries. */
++static char t_cache_name[13];
++static uint8_t *t_cache_ram;
++static uint32_t t_cache_len;
+ 
+ static void wlan_tftp_sess_rx(uint32_t port, uint32_t src_port,
+     const uint8_t *d, uint32_t len);
+@@ -1227,12 +1231,46 @@ static void
+ wlan_tftp_free_ram(struct tftp_sess *s)
+ {
+ 	if (s->ram != NULL) {
+-		kmem_free(kernel_map, (vm_offset_t)s->ram, (vm_size_t)round_page(s->ram_len));
++		if (s->ram != t_cache_ram) {
++			kmem_free(kernel_map, (vm_offset_t)s->ram, (vm_size_t)round_page(s->ram_len));
++		}
+ 		s->ram = NULL;
+ 		s->ram_len = 0;
+ 	}
+ }
+ 
++static void
++wlan_tftp_precache(const char *name)
++{
++	uint32_t sz = 0;
++	vm_offset_t rva = 0;
++	int rd;
++
++	if (t_cache_ram != NULL && strcmp(t_cache_name, name) == 0) {
++		return;
++	}
++	if (lavender_modem_fw_size(name, &sz) != 0 || sz == 0 || sz > (8u << 20)) {
++		return;
++	}
++	if (kmem_alloc(kernel_map, &rva, (vm_size_t)round_page(sz),
++	    KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return;
++	}
++	rd = lavender_modem_fw_read(name, 0, (void *)rva, sz);
++	if (rd == (int)sz) {
++		if (t_cache_ram != NULL) {
++			kmem_free(kernel_map, (vm_offset_t)t_cache_ram,
++			    (vm_size_t)round_page(t_cache_len));
++		}
++		strlcpy(t_cache_name, name, sizeof(t_cache_name));
++		t_cache_ram = (uint8_t *)rva;
++		t_cache_len = sz;
++		printf("SWEET WLAN: tftp pre-cached %s (%u bytes in RAM)\n", name, sz);
++	} else {
++		kmem_free(kernel_map, rva, (vm_size_t)round_page(sz));
++	}
++}
++
+ static boolean_t
+ wlan_tftp_active(void)
+ {
+@@ -1670,12 +1708,18 @@ wlan_tftp_req(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
+ 				return;
+ 			}
+ 			/*
+-			 * 0728: Pre-read firmware file into RAM once on RRQ so each
+-			 * 1472-byte block serves from memory instead of re-walking
+-			 * the FAT chain and re-reading 16 KiB eMMC clusters per block
+-			 * (which took >15 s on WLANMDSP.MBN and tripped SSR FATAL).
++			 * 0728/0731: Serve firmware from the persistent RAM cache when
++			 * pre-warmed (0 ms OACK, survives RRQ retries/evictions). On a
++			 * miss, read into RAM once and pin large firmware (>= 64 KiB)
++			 * into t_cache_* if empty so retries never re-read eMMC.
+ 			 */
+-			if (s->size > 0 && s->size <= (8u << 20)) {
++			if (t_cache_ram != NULL && strcmp(t_cache_name, s->name) == 0 &&
++			    t_cache_len == s->size) {
++				s->ram = t_cache_ram;
++				s->ram_len = t_cache_len;
++				printf("SWEET WLAN: tftp %s hit RAM cache (%u bytes)\n",
++				    s->name, s->ram_len);
++			} else if (s->size > 0 && s->size <= (8u << 20)) {
+ 				vm_offset_t rva = 0;
+ 				if (kmem_alloc(kernel_map, &rva, (vm_size_t)round_page(s->size),
+ 				    KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+@@ -1683,6 +1727,11 @@ wlan_tftp_req(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
+ 					if (rd == (int)s->size) {
+ 						s->ram = (uint8_t *)rva;
+ 						s->ram_len = s->size;
++						if (t_cache_ram == NULL && s->size >= 65536u) {
++							strlcpy(t_cache_name, s->name, sizeof(t_cache_name));
++							t_cache_ram = (uint8_t *)rva;
++							t_cache_len = s->size;
++						}
+ 						printf("SWEET WLAN: tftp %s cached %u bytes in RAM\n",
+ 						    s->name, s->ram_len);
+ 					} else {
+@@ -6812,6 +6861,12 @@ lavender_wlan_after_modem(void)
+ 		printf("SWEET WLAN: SMP2P watch done, slave-kernel %08x %s\n",
+ 		    sk_last, ready ? "READY" : "not ready");
+ 		if (ready) {
++			/*
++			 * 0731: Pre-cache WLANMDSP.MBN before opening GLINK/TFTP so the
++			 * first RRQ replies with OACK in ~1 ms instead of stalling 2.5 s
++			 * on eMMC FAT reads and missing the modem's 1000 ms timeout.
++			 */
++			wlan_tftp_precache("WLANMDSP.MBN");
+ 			if (wlan_glink_start(part)) {
+ 				if (wlan_mode >= 4) {
+ 					lav_wlan_ready_hook = lavender_wifi_on_ready;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1ef4cf8..565e9a2 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1202,7 +1202,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 			}
+ 			ldx -= fOffX;
+ 			ldy -= fOffY;
+-			bool covers = ls->memory != NULL && ls->bytesPerElement == 4 &&
++			bool covers = ls != fSurface && ls->memory != NULL && ls->bytesPerElement == 4 &&
+ 			    ls->elementWidth == 1 && ls->elementHeight == 1 &&
+ 			    ldx <= 0 && ldy <= 0 &&
+ 			    ldx + lw >= (int32_t)fWidth && ldy + lh >= (int32_t)fHeight;
+@@ -1250,12 +1250,14 @@ AppleCLCD::present(const uint8_t *rec)
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
+ 		/*
+-		 * 0728: Only skip fSurface when dst IS fPixels (fFlip[0] == NULL).
+-		 * With MDP5 double-buffering (fFlip[0] != NULL), dst is backBuffer(),
+-		 * so skipping fSurface (Surface 1) flipped an untouched 2-frame-old
+-		 * back buffer on every alternating frame.
++		 * 0731: Always skip fSurface (Surface 1, backed by frozen boot fPixels
++		 * at 0x9d400000). Under MDP5 double-buffering (fFlip[0] != NULL),
++		 * fPixels is never updated by present()/directPresent(), so blitting
++		 * fSurface overwrote backBuffer() with the stale boot console.
++		 * Excluding fSurface from fullCover above ensures dst is seeded from
++		 * fFlip[fFlipIdx] whenever a swap only submits fSurface.
+ 		 */
+-		if (s == NULL || (s == fSurface && fFlip[0] == NULL)) {
++		if (s == NULL || s == fSurface) {
+ 			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
