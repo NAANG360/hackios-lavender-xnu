@@ -867,6 +867,8 @@ struct part_copy {
 
 static struct part_copy g_parts[PART_MAX];
 static uint8_t *g_part_bounce;
+static vm_offset_t g_rmtfs_raw_va;
+static uint32_t g_rmtfs_raw_pa;
 static vm_offset_t g_rmtfs_va;
 static uint32_t g_rmtfs_pa;
 static boolean_t g_rmtfs_ready;
@@ -1086,26 +1088,34 @@ lavender_modem_rmtfs_buf(uint64_t *pa, uint32_t *size)
 		uint32_t pa32;
 		int r;
 
-		if (kmem_alloc_contig(kernel_map, &va, RMTFS_BUF_SIZE,
-		    PAGE_MASK, 0xff000, 0, KMA_DATA | KMA_ZERO,
-		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || va == 0) {
-			printf("SWEET MODEM: rmtfs buf alloc failed\n");
-			return ENOMEM;
-		}
-		pa32 = (uint32_t)pmap_find_phys(kernel_pmap,
-		    (addr64_t)va) << PAGE_SHIFT;
-		printf("SWEET MODEM: rmtfs buf va %08x pa %08x alloc ok\n",
-		    (uint32_t)va, pa32);
-		if (pa32 == 0 || pa32 + RMTFS_BUF_SIZE < pa32) {
-			printf("SWEET MODEM: rmtfs buf pa out of range\n");
-			kmem_free(kernel_map, va, RMTFS_BUF_SIZE);
-			return EINVAL;
+		if (g_rmtfs_raw_va != 0 && g_rmtfs_raw_pa != 0) {
+			va = g_rmtfs_raw_va;
+			pa32 = g_rmtfs_raw_pa;
+			printf("SWEET MODEM: rmtfs buf reusing early va %08x pa %08x\n",
+			    (uint32_t)va, pa32);
+		} else {
+			if (kmem_alloc_contig(kernel_map, &va, RMTFS_BUF_SIZE,
+			    PAGE_MASK, 0xff000, 0, KMA_DATA | KMA_ZERO,
+			    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || va == 0) {
+				printf("SWEET MODEM: rmtfs buf alloc failed\n");
+				return ENOMEM;
+			}
+			pa32 = (uint32_t)pmap_find_phys(kernel_pmap,
+			    (addr64_t)va) << PAGE_SHIFT;
+			printf("SWEET MODEM: rmtfs buf va %08x pa %08x alloc ok\n",
+			    (uint32_t)va, pa32);
+			if (pa32 == 0 || pa32 + RMTFS_BUF_SIZE < pa32) {
+				printf("SWEET MODEM: rmtfs buf pa out of range\n");
+				kmem_free(kernel_map, va, RMTFS_BUF_SIZE);
+				return EINVAL;
+			}
+			g_rmtfs_raw_va = va;
+			g_rmtfs_raw_pa = pa32;
 		}
 		r = scm_mem_assign(pa32, RMTFS_BUF_SIZE, src, 1, dst, perm, 2);
 		printf("SWEET MODEM: rmtfs buf %08x assign HLOS+MSS ret %d\n",
 		    pa32, r);
 		if (r != 0) {
-			kmem_free(kernel_map, va, RMTFS_BUF_SIZE);
 			return EIO;
 		}
 		g_rmtfs_pa = pa32;
@@ -1688,6 +1698,28 @@ lavender_modem_thread(__unused void *arg, __unused wait_result_t wr_)
 			return;
 		}
 		scm_pa = ptoa_64(pn);
+	}
+	/*
+	 * 0730: Pre-reserve the 3 MiB contiguous rmtfs shared buffer and 64 KiB
+	 * EFS DMA bounce buffer early (t ~ 20 s) while low RAM is unfragmented.
+	 */
+	if (step >= 3 && g_rmtfs_raw_va == 0) {
+		vm_offset_t rva = 0;
+
+		if (kmem_alloc_contig(kernel_map, &rva, RMTFS_BUF_SIZE,
+		    PAGE_MASK, 0xff000, 0, KMA_DATA | KMA_ZERO,
+		    VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS && rva != 0) {
+			uint32_t rpa = (uint32_t)pmap_find_phys(kernel_pmap,
+			    (addr64_t)rva) << PAGE_SHIFT;
+			if (rpa != 0 && rpa + RMTFS_BUF_SIZE > rpa) {
+				g_rmtfs_raw_va = rva;
+				g_rmtfs_raw_pa = rpa;
+				printf("SWEET MODEM: pre-reserved rmtfs 3M buf pa %08x\n", rpa);
+			} else {
+				kmem_free(kernel_map, rva, RMTFS_BUF_SIZE);
+			}
+		}
+		(void)part_bounce_get();
 	}
 
 	if (fat_open() == 0) {

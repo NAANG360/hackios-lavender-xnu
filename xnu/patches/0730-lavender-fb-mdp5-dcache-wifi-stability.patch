@@ -1,0 +1,394 @@
+From: port_ios lavender
+Subject: [PATCH 0730] lavender: fix black-screen dcache wedge on fSurface, verify MDP5 CTL_FLUSH with auto-fallback, cap GPU pool at 128 MiB, and harden early Wi-Fi/rmtfs bring-up
+
+Fixes the display black-screen regressions (0727-0729) and Wi-Fi/modem bring-up edge cases:
+1. iokit/Kernel/arm/SweetFramebuffer.cpp:
+   - Never call lavender_gpu_flush_phys() / flush_dcache64() on fSurface
+     (0x9d400000 ABL carve-out, WC) or non-cached surfaces; phystokv_range()
+     wedges/faults on no-map addresses and permanently hung AppleCLCD's vsync
+     workloop once 0728 stopped skipping fSurface under MDP5 double-buffering.
+   - Verify MDP5 CTL_FLUSH clears within 50 ms after the initial boot flip in
+     AppleCLCD::start(); if CTL0 does not latch, restore fBootSrc, release
+     fFlip/fCons/fFadeOrig, and fall back cleanly to the fPixels copy path.
+   - Fix fullCover check in present() to validate actual surface dimensions
+     when lw/lh <= 0 instead of assuming small overlays cover the whole panel.
+2. iokit/Kernel/arm/LavenderGPU.cpp:
+   - Cap early contiguous GPU pool at 128 MiB (down from 192 MiB in 0728) so
+     AppleCLCD, SpringBoard, and modem/WCN3990 keep 64 MiB more low RAM on 3 GB
+     lavender units.
+3. bsd/dev/lavender_wlan.c, bsd/dev/lavender_net.c, bsd/sys/lavender_net.h:
+   - Delay early en0/IO80211Controller attach by sweetwlandelay (capped to 10 s)
+     so AppleKeyStore/MiniIONetworkStack publish first (avoiding SpringBoard
+     stalls in SCNetworkInterfaceCopyAll) while still beating wifid (~12 s).
+   - Return EAGAIN (not 0) on pre-ready scans so lavender_sta does not cache an
+     empty scan result before WCN3990 finishes booting.
+   - Add lavender_net_set_address() and update en0's link-layer MAC via
+     ifnet_set_lladdr() once WCN3990 reports its real hardware MAC so ARP/DHCP
+     match the radio's transmitter MAC.
+   - Log FAILED on rmtfs open when lavender_modem_part_prepare() fails.
+4. bsd/dev/lavender_modem.c:
+   - Pre-reserve the 3 MiB contiguous rmtfs shared buffer and 64 KiB DMA bounce
+     buffer early in lavender_modem_thread() (t ~ 20 s) while low RAM is
+     unfragmented, reusing it when QRTR announces rmtfs.
+---
+diff --git a/bsd/dev/lavender_modem.c b/bsd/dev/lavender_modem.c
+index 3cb98ea..dff3943 100755
+--- a/bsd/dev/lavender_modem.c
++++ b/bsd/dev/lavender_modem.c
+@@ -867,6 +867,8 @@ struct part_copy {
+ 
+ static struct part_copy g_parts[PART_MAX];
+ static uint8_t *g_part_bounce;
++static vm_offset_t g_rmtfs_raw_va;
++static uint32_t g_rmtfs_raw_pa;
+ static vm_offset_t g_rmtfs_va;
+ static uint32_t g_rmtfs_pa;
+ static boolean_t g_rmtfs_ready;
+@@ -1086,26 +1088,34 @@ lavender_modem_rmtfs_buf(uint64_t *pa, uint32_t *size)
+ 		uint32_t pa32;
+ 		int r;
+ 
+-		if (kmem_alloc_contig(kernel_map, &va, RMTFS_BUF_SIZE,
+-		    PAGE_MASK, 0xff000, 0, KMA_DATA | KMA_ZERO,
+-		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || va == 0) {
+-			printf("SWEET MODEM: rmtfs buf alloc failed\n");
+-			return ENOMEM;
+-		}
+-		pa32 = (uint32_t)pmap_find_phys(kernel_pmap,
+-		    (addr64_t)va) << PAGE_SHIFT;
+-		printf("SWEET MODEM: rmtfs buf va %08x pa %08x alloc ok\n",
+-		    (uint32_t)va, pa32);
+-		if (pa32 == 0 || pa32 + RMTFS_BUF_SIZE < pa32) {
+-			printf("SWEET MODEM: rmtfs buf pa out of range\n");
+-			kmem_free(kernel_map, va, RMTFS_BUF_SIZE);
+-			return EINVAL;
++		if (g_rmtfs_raw_va != 0 && g_rmtfs_raw_pa != 0) {
++			va = g_rmtfs_raw_va;
++			pa32 = g_rmtfs_raw_pa;
++			printf("SWEET MODEM: rmtfs buf reusing early va %08x pa %08x\n",
++			    (uint32_t)va, pa32);
++		} else {
++			if (kmem_alloc_contig(kernel_map, &va, RMTFS_BUF_SIZE,
++			    PAGE_MASK, 0xff000, 0, KMA_DATA | KMA_ZERO,
++			    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS || va == 0) {
++				printf("SWEET MODEM: rmtfs buf alloc failed\n");
++				return ENOMEM;
++			}
++			pa32 = (uint32_t)pmap_find_phys(kernel_pmap,
++			    (addr64_t)va) << PAGE_SHIFT;
++			printf("SWEET MODEM: rmtfs buf va %08x pa %08x alloc ok\n",
++			    (uint32_t)va, pa32);
++			if (pa32 == 0 || pa32 + RMTFS_BUF_SIZE < pa32) {
++				printf("SWEET MODEM: rmtfs buf pa out of range\n");
++				kmem_free(kernel_map, va, RMTFS_BUF_SIZE);
++				return EINVAL;
++			}
++			g_rmtfs_raw_va = va;
++			g_rmtfs_raw_pa = pa32;
+ 		}
+ 		r = scm_mem_assign(pa32, RMTFS_BUF_SIZE, src, 1, dst, perm, 2);
+ 		printf("SWEET MODEM: rmtfs buf %08x assign HLOS+MSS ret %d\n",
+ 		    pa32, r);
+ 		if (r != 0) {
+-			kmem_free(kernel_map, va, RMTFS_BUF_SIZE);
+ 			return EIO;
+ 		}
+ 		g_rmtfs_pa = pa32;
+@@ -1689,6 +1699,28 @@ lavender_modem_thread(__unused void *arg, __unused wait_result_t wr_)
+ 		}
+ 		scm_pa = ptoa_64(pn);
+ 	}
++	/*
++	 * 0730: Pre-reserve the 3 MiB contiguous rmtfs shared buffer and 64 KiB
++	 * EFS DMA bounce buffer early (t ~ 20 s) while low RAM is unfragmented.
++	 */
++	if (step >= 3 && g_rmtfs_raw_va == 0) {
++		vm_offset_t rva = 0;
++
++		if (kmem_alloc_contig(kernel_map, &rva, RMTFS_BUF_SIZE,
++		    PAGE_MASK, 0xff000, 0, KMA_DATA | KMA_ZERO,
++		    VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS && rva != 0) {
++			uint32_t rpa = (uint32_t)pmap_find_phys(kernel_pmap,
++			    (addr64_t)rva) << PAGE_SHIFT;
++			if (rpa != 0 && rpa + RMTFS_BUF_SIZE > rpa) {
++				g_rmtfs_raw_va = rva;
++				g_rmtfs_raw_pa = rpa;
++				printf("SWEET MODEM: pre-reserved rmtfs 3M buf pa %08x\n", rpa);
++			} else {
++				kmem_free(kernel_map, rva, RMTFS_BUF_SIZE);
++			}
++		}
++		(void)part_bounce_get();
++	}
+ 
+ 	if (fat_open() == 0) {
+ 		int err = modem_boot_mba();
+diff --git a/bsd/dev/lavender_net.c b/bsd/dev/lavender_net.c
+index 1f3fdb5..48e966e 100644
+--- a/bsd/dev/lavender_net.c
++++ b/bsd/dev/lavender_net.c
+@@ -269,6 +269,15 @@ lavender_net_link_state(bool up)
+ 	net_link_event(net_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
+ }
+ 
++void
++lavender_net_set_address(const uint8_t address[6])
++{
++	if (net_ifp == NULL || address == NULL) {
++		return;
++	}
++	(void)ifnet_set_lladdr(net_ifp, address, ETHER_ADDR_LEN);
++}
++
+ 
+ /* The interface's own thread: for a link that wants to be asked, and for the minute's line in the log. */
+ static void
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+index 302a74c..81ed603 100755
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -1949,8 +1949,9 @@ wlan_rmtfs_rx(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
+ 				    strlen(rmtfs_map[caller].part));
+ 			}
+ 		}
+-		printf("SWEET WLAN: rmtfs open \"%s\" -> %s caller %u\n", path,
+-		    caller < 4 ? rmtfs_map[caller].part : "REJECTED", caller);
++		printf("SWEET WLAN: rmtfs open \"%s\" -> %s caller %u%s\n", path,
++		    caller < 4 ? rmtfs_map[caller].part : "REJECTED", caller,
++		    (caller < 4 && !ok) ? " FAILED" : "");
+ 		wlan_rmtfs_send(node, port, txn, msg, ok && caller < 4, 0x10,
+ 		    &caller, 4);
+ 		break;
+@@ -6461,7 +6462,7 @@ lavender_wifi_sta_scan(const struct lavender_sta_scan *what)
+ 		return ENETDOWN;
+ 	}
+ 	if (!lavender_wifi_radio_ready) {
+-		return 0;
++		return EAGAIN;
+ 	}
+ 	if (what != NULL && what->ssid_length > 0 && what->ssid_length <= 32) {
+ 		memcpy(api_scan_ssid, what->ssid, what->ssid_length);
+@@ -6638,7 +6639,9 @@ lavender_wifi_on_ready(void)
+ 	if (!lavender_wifi_attached) {
+ 		lavender_wifi_attach_iface(mac);
+ 	} else {
++		memcpy(lavender_wifi_net_link.address, mac, 6);
+ 		memcpy(lavender_wifi_sta_ops.address, mac, 6);
++		lavender_net_set_address(mac);
+ 	}
+ 	lavender_wifi_radio_ready = true;
+ 	printf("SWEET WLAN: WCN3990 radio ready on en0 (MAC %02x:%02x:%02x:%02x:%02x:%02x)\n",
+@@ -6878,11 +6881,15 @@ lavender_wlan_thread(__unused void *arg, __unused wait_result_t wr_)
+ 	}
+ 	if (wlan_mode >= 2) {
+ 		/*
+-		 * 0729: Attach en0 + IO80211Controller before wifid starts (~12 s)
+-		 * so Settings -> Wi-Fi is not permanently greyed out and Control
+-		 * Center does not snap the toggle off while WCN3990 boots.
++		 * 0729/0730: Wait sweetwlandelay (default 6 s, capped to 10 s) so
++		 * AppleKeyStore / MiniIONetworkStack finishes publishing before we
++		 * attach en0 + IO80211Controller (still beating wifid at ~12 s).
+ 		 */
+ 		if (wlan_mode >= 4) {
++			uint32_t attach_wait = delay_s > 10 ? 10 : delay_s;
++			if (attach_wait > 0) {
++				wlan_wait(attach_wait * 1000);
++			}
+ 			lavender_wifi_attach_early();
+ 		}
+ 		/*
+diff --git a/bsd/sys/lavender_net.h b/bsd/sys/lavender_net.h
+index 008016c..88e1870 100644
+--- a/bsd/sys/lavender_net.h
++++ b/bsd/sys/lavender_net.h
+@@ -54,6 +54,8 @@ bool lavender_net_attach(const struct lavender_net_link *link);
+ void lavender_net_input(const uint8_t *frame, size_t length);
+ /* Frames can pass now / can no longer pass. */
+ void lavender_net_link_state(bool up);
++/* Update en0's link-layer MAC once the hardware radio reports its real address. */
++void lavender_net_set_address(const uint8_t address[6]);
+ 
+ void lavender_net_init(void);            /* the links there are: each looks for its hardware (or its boot-arg) */
+ /* an Apple80211 request (SIOCGA80211, SIOCSA80211) for the interface of a radio: redwood_apple80211.c */
+diff --git a/iokit/Kernel/arm/LavenderGPU.cpp b/iokit/Kernel/arm/LavenderGPU.cpp
+index 74c1591..e70d19e 100755
+--- a/iokit/Kernel/arm/LavenderGPU.cpp
++++ b/iokit/Kernel/arm/LavenderGPU.cpp
+@@ -122,14 +122,13 @@ static void
+ lavPoolInit(void)
+ {
+ 	/*
+-	 * 0728: Raise early contiguous GPU pool to 192 MiB (with 160/128/96/64 MiB
+-	 * fallbacks). 128 MiB still hit 10 MiB BO OOMs (0xe00002bd) once Photos,
+-	 * Dialer, SpringBoard, and backboardd held concurrent full-screen FBOs,
+-	 * leaving Photos and Dialer blank white.
++	 * 0730: Cap early contiguous GPU pool at 128 MiB on 3 GB lavender units
++	 * so AppleCLCD flip buffers, SpringBoard, and modem/WCN3990 DMA pools
++	 * keep 64 MiB of extra low-RAM headroom during GUI bring-up.
+ 	 */
+ 	static const uint64_t sizes[] = {
+-		192ull << 20, 160ull << 20, 128ull << 20, 96ull << 20,
+-		64ull << 20, 48ull << 20, 32ull << 20, 16ull << 20
++		128ull << 20, 96ull << 20, 64ull << 20, 48ull << 20,
++		32ull << 20, 16ull << 20
+ 	};
+ 
+ 	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]) && gPool == NULL; i++) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index f5f35ed..1ef4cf8 100755
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -503,7 +503,53 @@ AppleCLCD::start(IOService *provider)
+ 			IOLog("SWEET FB: console double buffered (shadow %#llx)\n", fConsPhys);
+ 		} else {
+ 			OSSafeReleaseNULL(fCons);
++			if (fFlip[0] != NULL) {
++				flipFrom((const uint8_t *)fPixels, fRowBytes);
++			}
++		}
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++		/*
++		 * 0730: Verify CTL_FLUSH actually clears at vsync (~16.7 ms) after our
++		 * first flip; if CTL0 does not own this pipe or SMMU blocks fFlipPhys,
++		 * restore ABL's fBootSrc and fall back cleanly to the fPixels copy path
++		 * instead of leaving the panel stuck black.
++		 */
++		if (fFlip[0] != NULL && fCtl0 != NULL) {
++			uint32_t mask = fFlushMask ? fFlushMask : 0x20001u;
++			uint32_t waited = 0;
++			bool cleared = false;
++			for (waited = 0; waited < 500; waited++) {
++				if ((fCtl0[0x18 / 4] & mask) == 0) {
++					cleared = true;
++					break;
++				}
++				delay(100);
++			}
++			if (cleared) {
++				IOLog("SWEET FB: lavender MDP5 CTL_FLUSH %#x verified (cleared in %u.%u ms)\n",
++				    mask, waited / 10, waited % 10);
++			} else {
++				IOLog("SWEET FB: lavender MDP5 CTL_FLUSH %#x stuck (%#x); falling back to copy path\n",
++				    mask, fCtl0[0x18 / 4]);
++				scanFrom(fBootSrc, fBootStride);
++				if (fCons != NULL) {
++					memcpy((void *)fPixels, fCons->getBytesNoCopy(), fsz);
++					sweet_console_retarget((vm_offset_t)fPixels);
++					sweet_console_show_hook = NULL;
++					sweet_cons_fb = NULL;
++					fConsShown = false;
++				}
++				OSSafeReleaseNULL(fFlip[0]);
++				OSSafeReleaseNULL(fFlip[1]);
++				OSSafeReleaseNULL(fFadeOrig);
++				OSSafeReleaseNULL(fCons);
++				fFlipPhys[0] = fFlipPhys[1] = 0;
++				fConsPhys = 0;
++				fVig0 = NULL;
++				fCtl0 = NULL;
++			}
+ 		}
++#endif
+ 	}
+ #endif
+ 	uint32_t hz = 10;
+@@ -1055,12 +1101,14 @@ AppleCLCD::directPresent(const uint8_t *rec)
+ 			if (va != 0) {
+ #if defined(ARM64_BOARD_CONFIG_LAVENDER)
+ 				/*
+-				 * 0728: Wait for Adreno idle and invalidate CPU dcache over the
+-				 * GPU-rendered scanout surface before copying into fFlip; otherwise
+-				 * the CPU reads stale cache lines / half-drawn tiles.
++				 * 0728/0730: Wait for Adreno idle and invalidate CPU dcache only
++				 * for cached RAM surfaces (never on fSurface / 0x9d400000 carve-out
++				 * or WC mappings, where flush_dcache64 wedges/faults).
+ 				 */
+ 				lavender_gpu_wait_idle();
+-				lavender_gpu_flush_phys(pa, (uint64_t)fHeight * s->bytesPerRow);
++				if (s != fSurface && s->mapCache == kIOMapDefaultCache) {
++					lavender_gpu_flush_phys(pa, (uint64_t)fHeight * s->bytesPerRow);
++				}
+ #endif
+ 				/*
+ 				 * Copy into our back buffer and flip: CoreAnimation may start the
+@@ -1136,13 +1184,30 @@ AppleCLCD::present(const uint8_t *rec)
+ 			if (!(mask & (1u << l)) || lid == 0) {
+ 				continue;
+ 			}
++			SweetSurface *ls = sweet_surface_copy(lid);
++			if (ls == NULL) {
++				continue;
++			}
+ 			const uint8_t *lb = rec + 0xc4 + 16 * l;
+-			int32_t ldx = (int32_t)get32(lb, 0) - fOffX;
+-			int32_t ldy = (int32_t)get32(lb, 4) - fOffY;
++			int32_t ldx = (int32_t)get32(lb, 0);
++			int32_t ldy = (int32_t)get32(lb, 4);
+ 			int32_t lw = (int32_t)get32(lb, 8);
+ 			int32_t lh = (int32_t)get32(lb, 12);
+-			if ((lw <= 0 && lh <= 0) ||
+-			    (ldx <= 0 && ldy <= 0 && ldx + lw >= (int32_t)fWidth && ldy + lh >= (int32_t)fHeight)) {
++			if (lw <= 0 || lh <= 0) {
++				lw = (int32_t)ls->width;
++				lh = (int32_t)ls->height;
++			}
++			if (ldx < 0 || ldy < 0) {
++				ldx = ldy = 0;
++			}
++			ldx -= fOffX;
++			ldy -= fOffY;
++			bool covers = ls->memory != NULL && ls->bytesPerElement == 4 &&
++			    ls->elementWidth == 1 && ls->elementHeight == 1 &&
++			    ldx <= 0 && ldy <= 0 &&
++			    ldx + lw >= (int32_t)fWidth && ldy + lh >= (int32_t)fHeight;
++			ls->release();
++			if (covers) {
+ 				fullCover = true;
+ 				break;
+ 			}
+@@ -1240,25 +1305,29 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (src != 0 && bpe == 4) {
+ #if defined(ARM64_BOARD_CONFIG_LAVENDER)
+ 			/*
+-			 * 0719: invalidate CPU dcache for GPU-rendered contiguous display
+-			 * surfaces once per presented frame instead of after every gemSubmit().
++			 * 0719/0730: invalidate CPU dcache for GPU-rendered RAM surfaces once
++			 * per presented frame. Never call flush_dcache64() on fSurface
++			 * (0x9d400000 ABL carve-out, WC): phystokv_range() wedges/faults on
++			 * no-map addresses and permanently hangs AppleCLCD's vsync workloop.
+ 			 */
+ 			lavender_gpu_wait_idle();
+-			uint64_t startOff = s->offset + (uint64_t)sy * s->bytesPerRow;
+-			if (last > startOff) {
+-				uint64_t pos = startOff;
+-				while (pos < last) {
+-					IOByteCount segLen = 0;
+-					uint64_t pa = s->memory->getPhysicalSegment(pos, &segLen, kIOMemoryMapperNone);
+-					if (pa == 0 || segLen == 0) {
+-						break;
+-					}
+-					uint64_t chunk = last - pos;
+-					if (chunk > segLen) {
+-						chunk = segLen;
++			if (s != fSurface && s->mapCache == kIOMapDefaultCache) {
++				uint64_t startOff = s->offset + (uint64_t)sy * s->bytesPerRow;
++				if (last > startOff) {
++					uint64_t pos = startOff;
++					while (pos < last) {
++						IOByteCount segLen = 0;
++						uint64_t pa = s->memory->getPhysicalSegment(pos, &segLen, kIOMemoryMapperNone);
++						if (pa == 0 || segLen == 0) {
++							break;
++						}
++						uint64_t chunk = last - pos;
++						if (chunk > segLen) {
++							chunk = segLen;
++						}
++						lavender_gpu_flush_phys(pa, chunk);
++						pos += chunk;
+ 					}
+-					lavender_gpu_flush_phys(pa, chunk);
+-					pos += chunk;
+ 				}
+ 			}
+ #endif

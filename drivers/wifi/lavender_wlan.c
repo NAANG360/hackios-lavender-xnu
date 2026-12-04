@@ -1949,8 +1949,9 @@ wlan_rmtfs_rx(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
 				    strlen(rmtfs_map[caller].part));
 			}
 		}
-		printf("SWEET WLAN: rmtfs open \"%s\" -> %s caller %u\n", path,
-		    caller < 4 ? rmtfs_map[caller].part : "REJECTED", caller);
+		printf("SWEET WLAN: rmtfs open \"%s\" -> %s caller %u%s\n", path,
+		    caller < 4 ? rmtfs_map[caller].part : "REJECTED", caller,
+		    (caller < 4 && !ok) ? " FAILED" : "");
 		wlan_rmtfs_send(node, port, txn, msg, ok && caller < 4, 0x10,
 		    &caller, 4);
 		break;
@@ -6461,7 +6462,7 @@ lavender_wifi_sta_scan(const struct lavender_sta_scan *what)
 		return ENETDOWN;
 	}
 	if (!lavender_wifi_radio_ready) {
-		return 0;
+		return EAGAIN;
 	}
 	if (what != NULL && what->ssid_length > 0 && what->ssid_length <= 32) {
 		memcpy(api_scan_ssid, what->ssid, what->ssid_length);
@@ -6638,7 +6639,9 @@ lavender_wifi_on_ready(void)
 	if (!lavender_wifi_attached) {
 		lavender_wifi_attach_iface(mac);
 	} else {
+		memcpy(lavender_wifi_net_link.address, mac, 6);
 		memcpy(lavender_wifi_sta_ops.address, mac, 6);
+		lavender_net_set_address(mac);
 	}
 	lavender_wifi_radio_ready = true;
 	printf("SWEET WLAN: WCN3990 radio ready on en0 (MAC %02x:%02x:%02x:%02x:%02x:%02x)\n",
@@ -6878,11 +6881,15 @@ lavender_wlan_thread(__unused void *arg, __unused wait_result_t wr_)
 	}
 	if (wlan_mode >= 2) {
 		/*
-		 * 0729: Attach en0 + IO80211Controller before wifid starts (~12 s)
-		 * so Settings -> Wi-Fi is not permanently greyed out and Control
-		 * Center does not snap the toggle off while WCN3990 boots.
+		 * 0729/0730: Wait sweetwlandelay (default 6 s, capped to 10 s) so
+		 * AppleKeyStore / MiniIONetworkStack finishes publishing before we
+		 * attach en0 + IO80211Controller (still beating wifid at ~12 s).
 		 */
 		if (wlan_mode >= 4) {
+			uint32_t attach_wait = delay_s > 10 ? 10 : delay_s;
+			if (attach_wait > 0) {
+				wlan_wait(attach_wait * 1000);
+			}
 			lavender_wifi_attach_early();
 		}
 		/*

@@ -503,7 +503,53 @@ AppleCLCD::start(IOService *provider)
 			IOLog("SWEET FB: console double buffered (shadow %#llx)\n", fConsPhys);
 		} else {
 			OSSafeReleaseNULL(fCons);
+			if (fFlip[0] != NULL) {
+				flipFrom((const uint8_t *)fPixels, fRowBytes);
+			}
 		}
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+		/*
+		 * 0730: Verify CTL_FLUSH actually clears at vsync (~16.7 ms) after our
+		 * first flip; if CTL0 does not own this pipe or SMMU blocks fFlipPhys,
+		 * restore ABL's fBootSrc and fall back cleanly to the fPixels copy path
+		 * instead of leaving the panel stuck black.
+		 */
+		if (fFlip[0] != NULL && fCtl0 != NULL) {
+			uint32_t mask = fFlushMask ? fFlushMask : 0x20001u;
+			uint32_t waited = 0;
+			bool cleared = false;
+			for (waited = 0; waited < 500; waited++) {
+				if ((fCtl0[0x18 / 4] & mask) == 0) {
+					cleared = true;
+					break;
+				}
+				delay(100);
+			}
+			if (cleared) {
+				IOLog("SWEET FB: lavender MDP5 CTL_FLUSH %#x verified (cleared in %u.%u ms)\n",
+				    mask, waited / 10, waited % 10);
+			} else {
+				IOLog("SWEET FB: lavender MDP5 CTL_FLUSH %#x stuck (%#x); falling back to copy path\n",
+				    mask, fCtl0[0x18 / 4]);
+				scanFrom(fBootSrc, fBootStride);
+				if (fCons != NULL) {
+					memcpy((void *)fPixels, fCons->getBytesNoCopy(), fsz);
+					sweet_console_retarget((vm_offset_t)fPixels);
+					sweet_console_show_hook = NULL;
+					sweet_cons_fb = NULL;
+					fConsShown = false;
+				}
+				OSSafeReleaseNULL(fFlip[0]);
+				OSSafeReleaseNULL(fFlip[1]);
+				OSSafeReleaseNULL(fFadeOrig);
+				OSSafeReleaseNULL(fCons);
+				fFlipPhys[0] = fFlipPhys[1] = 0;
+				fConsPhys = 0;
+				fVig0 = NULL;
+				fCtl0 = NULL;
+			}
+		}
+#endif
 	}
 #endif
 	uint32_t hz = 10;
@@ -1055,12 +1101,14 @@ AppleCLCD::directPresent(const uint8_t *rec)
 			if (va != 0) {
 #if defined(ARM64_BOARD_CONFIG_LAVENDER)
 				/*
-				 * 0728: Wait for Adreno idle and invalidate CPU dcache over the
-				 * GPU-rendered scanout surface before copying into fFlip; otherwise
-				 * the CPU reads stale cache lines / half-drawn tiles.
+				 * 0728/0730: Wait for Adreno idle and invalidate CPU dcache only
+				 * for cached RAM surfaces (never on fSurface / 0x9d400000 carve-out
+				 * or WC mappings, where flush_dcache64 wedges/faults).
 				 */
 				lavender_gpu_wait_idle();
-				lavender_gpu_flush_phys(pa, (uint64_t)fHeight * s->bytesPerRow);
+				if (s != fSurface && s->mapCache == kIOMapDefaultCache) {
+					lavender_gpu_flush_phys(pa, (uint64_t)fHeight * s->bytesPerRow);
+				}
 #endif
 				/*
 				 * Copy into our back buffer and flip: CoreAnimation may start the
@@ -1136,13 +1184,30 @@ AppleCLCD::present(const uint8_t *rec)
 			if (!(mask & (1u << l)) || lid == 0) {
 				continue;
 			}
+			SweetSurface *ls = sweet_surface_copy(lid);
+			if (ls == NULL) {
+				continue;
+			}
 			const uint8_t *lb = rec + 0xc4 + 16 * l;
-			int32_t ldx = (int32_t)get32(lb, 0) - fOffX;
-			int32_t ldy = (int32_t)get32(lb, 4) - fOffY;
+			int32_t ldx = (int32_t)get32(lb, 0);
+			int32_t ldy = (int32_t)get32(lb, 4);
 			int32_t lw = (int32_t)get32(lb, 8);
 			int32_t lh = (int32_t)get32(lb, 12);
-			if ((lw <= 0 && lh <= 0) ||
-			    (ldx <= 0 && ldy <= 0 && ldx + lw >= (int32_t)fWidth && ldy + lh >= (int32_t)fHeight)) {
+			if (lw <= 0 || lh <= 0) {
+				lw = (int32_t)ls->width;
+				lh = (int32_t)ls->height;
+			}
+			if (ldx < 0 || ldy < 0) {
+				ldx = ldy = 0;
+			}
+			ldx -= fOffX;
+			ldy -= fOffY;
+			bool covers = ls->memory != NULL && ls->bytesPerElement == 4 &&
+			    ls->elementWidth == 1 && ls->elementHeight == 1 &&
+			    ldx <= 0 && ldy <= 0 &&
+			    ldx + lw >= (int32_t)fWidth && ldy + lh >= (int32_t)fHeight;
+			ls->release();
+			if (covers) {
 				fullCover = true;
 				break;
 			}
@@ -1240,25 +1305,29 @@ AppleCLCD::present(const uint8_t *rec)
 		if (src != 0 && bpe == 4) {
 #if defined(ARM64_BOARD_CONFIG_LAVENDER)
 			/*
-			 * 0719: invalidate CPU dcache for GPU-rendered contiguous display
-			 * surfaces once per presented frame instead of after every gemSubmit().
+			 * 0719/0730: invalidate CPU dcache for GPU-rendered RAM surfaces once
+			 * per presented frame. Never call flush_dcache64() on fSurface
+			 * (0x9d400000 ABL carve-out, WC): phystokv_range() wedges/faults on
+			 * no-map addresses and permanently hangs AppleCLCD's vsync workloop.
 			 */
 			lavender_gpu_wait_idle();
-			uint64_t startOff = s->offset + (uint64_t)sy * s->bytesPerRow;
-			if (last > startOff) {
-				uint64_t pos = startOff;
-				while (pos < last) {
-					IOByteCount segLen = 0;
-					uint64_t pa = s->memory->getPhysicalSegment(pos, &segLen, kIOMemoryMapperNone);
-					if (pa == 0 || segLen == 0) {
-						break;
+			if (s != fSurface && s->mapCache == kIOMapDefaultCache) {
+				uint64_t startOff = s->offset + (uint64_t)sy * s->bytesPerRow;
+				if (last > startOff) {
+					uint64_t pos = startOff;
+					while (pos < last) {
+						IOByteCount segLen = 0;
+						uint64_t pa = s->memory->getPhysicalSegment(pos, &segLen, kIOMemoryMapperNone);
+						if (pa == 0 || segLen == 0) {
+							break;
+						}
+						uint64_t chunk = last - pos;
+						if (chunk > segLen) {
+							chunk = segLen;
+						}
+						lavender_gpu_flush_phys(pa, chunk);
+						pos += chunk;
 					}
-					uint64_t chunk = last - pos;
-					if (chunk > segLen) {
-						chunk = segLen;
-					}
-					lavender_gpu_flush_phys(pa, chunk);
-					pos += chunk;
 				}
 			}
 #endif
