@@ -5001,7 +5001,6 @@ santoni_sys_upd_mark_done(const void *sector0)
 	return error;
 }
 
-
 static int
 santoni_sdhci_open(__unused dev_t dev, int flags, __unused int devtype,
     __unused struct proc *p)
