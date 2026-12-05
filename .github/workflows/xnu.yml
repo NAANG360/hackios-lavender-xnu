@@ -459,7 +459,7 @@ jobs:
           LAVGPU_DELAY="${LAVGPU_DELAY:-3}"
           SWEETFB_HZ="${{ inputs.sweetfb_hz }}"
           SWEETFB_HZ="${SWEETFB_HZ:-60}"
-          COMMON="emmcrw=1 rootrw=1 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 wdt=-1 wdt_test=no_user_checkin cpus=4 lavenderrpm=0 lavenderqup=0 lavgpu=$LAVGPU_STEP lavgpudelay=$LAVGPU_DELAY lavgpuclk=160 sweetcpul=58 sweetemmc_mode=2 sweetfb_hz=$SWEETFB_HZ sweetouchi2c=1 sweetouchwait=0"
+          COMMON="emmcrw=1 rootrw=1 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 vm_compressor=2 wdt=-1 wdt_test=no_user_checkin cpus=4 lavenderrpm=0 lavenderqup=0 lavgpu=$LAVGPU_STEP lavgpudelay=$LAVGPU_DELAY lavgpuclk=160 sweetcpul=58 sweetemmc_mode=2 sweetfb_hz=$SWEETFB_HZ sweetouchi2c=1 sweetouchwait=0"
           FB_TEST="${{ inputs.fb_test_pattern || 'off' }}"
           FB_ARG=""
           FB_VERIFY="--reject sweetfbtest=1"

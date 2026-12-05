@@ -1,0 +1,293 @@
+From: port_ios lavender
+Subject: [PATCH 0738] lavender: pre-alloc WLAN DMA pool at boot, fix audio ASM map dest_port=0 + write flags, stop Surface contiguous storms
+
+1. Wi-Fi (bsd/dev/lavender_wlan.c):
+   - Pre-allocate the contiguous WCN3990 DMA pool early inside
+     lavender_wlan_probe() (~t=22 s before launchd/SpringBoard fragment RAM)
+     with 8/6/4/2 MiB fallback so ANOC2 SMMU Stage-1 table + CE rings + WMI/HTT
+     never fail with vm_page_find_contiguous at t=171 s (eliminating the
+     subsequent t=182 s modem SSR FATAL).
+2. Audio (bsd/dev/lavender_audio.c):
+   - Fix ASM_CMD_SHARED_MEM_MAP_REGIONS (0x10d92) error 8 (ADSP_EHANDLE) by
+     addressing it to ASM service root dest_port=0 instead of stream port
+     0x101/0x201, with automatic fallback across (pool=3,prop=0), (pool=0,prop=0),
+     and (pool=3,prop=1).
+   - Clear bit 31 (TIMESTAMP_VALID) in ASM_DATA_CMD_WRITE_V2 flags (0 instead
+     of 0x80000000) so PCM frames and the 440 Hz startup chime play immediately.
+3. Memory / App Stability (iokit/Kernel/arm/SweetSurface.cpp):
+   - Restrict kIOMemoryPhysicallyContiguous scanout allocation to backboardd
+     (max 2 slots) and stop attempting contiguous allocations for non-scanout
+     SpringBoard/app surfaces, eliminating repeated 10 MiB vm_page_find_contiguous
+     + zone_gc stalls and memory pressure.
+---
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -3882,6 +3882,7 @@
+ static uint8_t *wlan_pool_va;
+ static uint64_t wlan_pool_pa;
+ static uint32_t wlan_pool_off;
++static uint32_t wlan_pool_size;
+ 
+ static inline void
+ mb(void)
+@@ -3930,41 +3931,63 @@
+ 	printf("SWEET WLAN: masked 12 WCN3990 CE SPIs (413-418,420-425)\n");
+ }
+ 
++static bool
++wlan_pool_ensure(void)
++{
++	static const uint32_t sizes[] = {
++		WLAN_DMA_POOL_SIZE, 6u * 1024u * 1024u, 4u * 1024u * 1024u, 2u * 1024u * 1024u
++	};
++	vm_offset_t cva = 0, ncva = 0;
++	uint32_t got = 0;
++	ppnum_t pn;
++
++	if (wlan_pool_va != NULL) {
++		return true;
++	}
++	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
++		if (kmem_alloc_contig(kernel_map, &cva, sizes[i], 0xfffu, 0, 0,
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++			got = sizes[i];
++			break;
++		}
++	}
++	if (got == 0) {
++		printf("SWEET WLAN: contiguous DMA pool alloc failed (8/6/4/2 MiB)\n");
++		return false;
++	}
++	pn = pmap_find_phys(kernel_pmap, (addr64_t)cva);
++	if (pn == 0) {
++		printf("SWEET WLAN: DMA pool pmap_find_phys failed\n");
++		return false;
++	}
++	wlan_pool_pa = ptoa_64(pn);
++	flush_dcache64((addr64_t)wlan_pool_pa, got, TRUE);
++	ncva = ml_io_map_wcomb((vm_offset_t)wlan_pool_pa, got);
++	if (ncva == 0) {
++		printf("SWEET WLAN: DMA pool ml_io_map_wcomb failed\n");
++		return false;
++	}
++	wlan_pool_va = (uint8_t *)ncva;
++	wlan_pool_size = got;
++	wlan_pool_off = 0;
++	printf("SWEET WLAN: DMA pool %u MiB PA %llx (Normal-NC)\n",
++	    got >> 20, (unsigned long long)wlan_pool_pa);
++	return true;
++}
++
+ static void *
+ pool_alloc(uint64_t size, uint64_t *pa)
+ {
+ 	uint32_t align = size >= 4096u ? 4096u : 64u;
+ 	uint32_t off;
+ 
+-	if (wlan_pool_va == NULL) {
+-		vm_offset_t cva = 0, ncva = 0;
+-		ppnum_t pn;
+-		if (kmem_alloc_contig(kernel_map, &cva, WLAN_DMA_POOL_SIZE, 0xfffu, 0, 0,
+-		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+-			printf("SWEET WLAN: 8 MiB contiguous DMA pool alloc failed\n");
+-			return NULL;
+-		}
+-		pn = pmap_find_phys(kernel_pmap, (addr64_t)cva);
+-		if (pn == 0) {
+-			printf("SWEET WLAN: DMA pool pmap_find_phys failed\n");
+-			return NULL;
+-		}
+-		wlan_pool_pa = ptoa_64(pn);
+-		flush_dcache64((addr64_t)wlan_pool_pa, WLAN_DMA_POOL_SIZE, TRUE);
+-		ncva = ml_io_map_wcomb((vm_offset_t)wlan_pool_pa, WLAN_DMA_POOL_SIZE);
+-		if (ncva == 0) {
+-			printf("SWEET WLAN: DMA pool ml_io_map_wcomb failed\n");
+-			return NULL;
+-		}
+-		wlan_pool_va = (uint8_t *)ncva;
+-		wlan_pool_off = 0;
+-		printf("SWEET WLAN: DMA pool 8 MiB PA %llx (Normal-NC)\n",
+-		    (unsigned long long)wlan_pool_pa);
++	if (!wlan_pool_ensure()) {
++		return NULL;
+ 	}
+ 	off = (wlan_pool_off + align - 1u) & ~(align - 1u);
+-	if (off + size > WLAN_DMA_POOL_SIZE) {
++	if (off + size > wlan_pool_size) {
+ 		printf("SWEET WLAN: DMA pool exhausted (need %llu, used %u/%u)\n",
+-		    (unsigned long long)size, off, WLAN_DMA_POOL_SIZE);
++		    (unsigned long long)size, off, wlan_pool_size);
+ 		return NULL;
+ 	}
+ 	wlan_pool_off = off + (uint32_t)size;
+@@ -7055,6 +7078,14 @@
+ 	}
+ 	started = 1;
+ 	wlan_mode = on;
++	/*
++	 * 0738: Pre-reserve the contiguous WCN3990 DMA pool early at boot
++	 * before launchd/SpringBoard fragment RAM (~t=22 s), so ANOC2 SMMU
++	 * page table + CE rings + WMI/HTT allocations never fail at t=170 s.
++	 */
++	if (wlan_mode >= 4) {
++		(void)wlan_pool_ensure();
++	}
+ 	if (kernel_thread_start(lavender_wlan_thread, NULL, &thread) ==
+ 	    KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -2368,7 +2368,7 @@
+ 							    adm_status, adm_copp);
+ 						}
+ 					} else if (a->opcode == ASM_CMDRSP_SHARED_MEM_MAP_REGIONS) {
+-						if (a->token == 21) {
++						if (a->token >= 23 && a->token <= 29) {
+ 							asm_cap_mem_handle = w0;
+ 							printf("SWEET AUDIO: ASM cap mem handle %#x\n", w0);
+ 						} else {
+@@ -2943,28 +2943,49 @@
+ #define AUDIO_DMA_SIZE 16384u
+ 
+ static void
+-audio_asm_map_mem(uint16_t port, uint64_t pa, uint32_t size, uint32_t token)
+-{
+-	struct {
+-		uint16_t mem_pool_id;
+-		uint16_t num_regions;
+-		uint32_t property_flag;
+-		uint32_t shm_addr_lsw;
+-		uint32_t shm_addr_msw;
+-		uint32_t mem_size_bytes;
+-	} __attribute__((packed)) map = {
+-		ADSP_MEMORY_MAP_SHMEM8_4K_POOL, 1, 0,
+-		(uint32_t)(pa & 0xffffffffu), (uint32_t)(pa >> 32), size
++audio_asm_map_mem(uint16_t src_port, uint64_t pa, uint32_t size,
++    uint32_t token_base, uint32_t *handle_out)
++{
++	/*
++	 * 0738: ASM_CMD_SHARED_MEM_MAP_REGIONS (0x10d92) is an ASM service-level
++	 * command and MUST be addressed to dest_port = 0 (NOT stream port 0x101/0x201,
++	 * which returned ADSP_EHANDLE = 8). Try standard SHMEM8_4K_POOL physical
++	 * first, then pool=0 physical, then virtual fallback if needed.
++	 */
++	static const struct {
++		uint16_t pool;
++		uint32_t prop;
++	} tries[] = {
++		{ ADSP_MEMORY_MAP_SHMEM8_4K_POOL, 0u },
++		{ 0u, 0u },
++		{ ADSP_MEMORY_MAP_SHMEM8_4K_POOL, 1u },
+ 	};
+-	uint32_t ms;
+-
+-	printf("SWEET AUDIO: ASM map_mem port %#x pa %#llx size %u pool %u\n",
+-	    port, (unsigned long long)pa, size, map.mem_pool_id);
+-	(void)glink_send_apr_pkt(APR_SVC_ASM, port, port,
+-	    ASM_CMD_SHARED_MEM_MAP_REGIONS, &map, sizeof(map), token);
+-	for (ms = 0; ms < 500; ms += 10) {
+-		while (glink_rx_one()) {}
+-		audio_wait(10);
++
++	for (unsigned t = 0; t < sizeof(tries) / sizeof(tries[0]); t++) {
++		struct {
++			uint16_t mem_pool_id;
++			uint16_t num_regions;
++			uint32_t property_flag;
++			uint32_t shm_addr_lsw;
++			uint32_t shm_addr_msw;
++			uint32_t mem_size_bytes;
++		} __attribute__((packed)) map = {
++			tries[t].pool, 1, tries[t].prop,
++			(uint32_t)(pa & 0xffffffffu), (uint32_t)(pa >> 32), size
++		};
++		uint32_t ms;
++
++		printf("SWEET AUDIO: ASM map_mem dst 0 src %#x pa %#llx size %u pool %u prop %u\n",
++		    src_port, (unsigned long long)pa, size, map.mem_pool_id, map.property_flag);
++		(void)glink_send_apr_pkt(APR_SVC_ASM, src_port, 0,
++		    ASM_CMD_SHARED_MEM_MAP_REGIONS, &map, sizeof(map), token_base + t);
++		for (ms = 0; ms < 400 && *handle_out == 0; ms += 10) {
++			while (glink_rx_one()) {}
++			audio_wait(10);
++		}
++		if (*handle_out != 0) {
++			return;
++		}
+ 	}
+ }
+ 
+@@ -2996,7 +3017,7 @@
+ 	wr.buf_addr_msw = (uint32_t)(asm_play_pa >> 32);
+ 	wr.mem_map_handle = asm_play_mem_handle;
+ 	wr.buf_size = nbytes;
+-	wr.flags = 0x80000000u; /* no timestamp */
++	wr.flags = 0u; /* 0738: bit 31 is TIMESTAMP_VALID; 0 = play immediately */
+ 	if (!glink_send_apr_pkt(APR_SVC_ASM, STREAM_PORT, STREAM_PORT,
+ 	    ASM_DATA_CMD_WRITE_V2, &wr, sizeof(wr), 30)) {
+ 		return EIO;
+@@ -3109,11 +3130,11 @@
+ 	audio_pm660l_enable_spk_mic();
+ 	audio_mic_init();
+ 	if (audio_contig(AUDIO_DMA_SIZE, &asm_play_va, &asm_play_pa) == 0) {
+-		audio_asm_map_mem(STREAM_PORT, asm_play_pa, AUDIO_DMA_SIZE, 20);
++		audio_asm_map_mem(STREAM_PORT, asm_play_pa, AUDIO_DMA_SIZE, 20, &asm_play_mem_handle);
+ 		audio_ready_play = (asm_play_mem_handle != 0);
+ 	}
+ 	if (audio_contig(AUDIO_DMA_SIZE, &asm_cap_va, &asm_cap_pa) == 0) {
+-		audio_asm_map_mem(CAPTURE_PORT, asm_cap_pa, AUDIO_DMA_SIZE, 21);
++		audio_asm_map_mem(CAPTURE_PORT, asm_cap_pa, AUDIO_DMA_SIZE, 23, &asm_cap_mem_handle);
+ 		audio_ready_cap = (asm_cap_mem_handle != 0);
+ 	}
+ 	if (audio_cdev_major < 0) {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -98,7 +98,7 @@
+ 
+ /* topaz scanout: at most 6 contiguous 16 MiB surfaces */
+ #define SWEET_SCANOUT_SLOT      (16u << 20)
+-#define SWEET_SCANOUT_SLOTS     6
++#define SWEET_SCANOUT_SLOTS     2
+ static uint32_t sweet_scanout_used;             /* bit per slot, sweet_surface_lock */
+ static uint32_t sweet_scanout_w[2], sweet_scanout_h[2];
+ static int      sweet_scanout_enabled = -1;
+@@ -841,12 +841,11 @@
+ 			    client_address->unsigned64BitValue(), used, s->width, s->height, s->pixelFormat, ret);
+ 		}
+ 	}
+-	bool scanoutTried = false;
+-	if (ret == kIOReturnSuccess && s->memory == NULL && sweet_scanout_eligible(s)) {
++	char creator_name[32];
++	proc_selfname(creator_name, sizeof(creator_name));
++	bool is_backboardd = (strcmp(creator_name, "backboardd") == 0);
++	if (ret == kIOReturnSuccess && s->memory == NULL && is_backboardd && sweet_scanout_eligible(s)) {
+ 		int slot = sweet_scanout_alloc_slot();
+-		if (slot >= 0) {
+-			scanoutTried = true;
+-		}
+ 		if (slot >= 0) {
+ 			/*
+ 			 * Real RAM, physically contiguous and below 4 GiB (the display SMMU is
+@@ -885,14 +884,11 @@
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+-#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+-			/* 0728: Do not retry a failing contiguous scan right after scanout alloc failed. */
+-			if (!scanoutTried && s->allocSize <= SWEET_SCANOUT_SLOT) {
+-				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+-				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
+-				    s->allocSize, 0x00000000fffff000ull);
+-			}
+-#endif
++			/*
++			 * 0738: Non-scanout surfaces (SpringBoard snapshots, app textures) do NOT
++			 * need physically contiguous RAM. Skipping kIOMemoryPhysicallyContiguous
++			 * here eliminates vm_page_find_contiguous(num=617/622) + zone_gc stalls.
++			 */
+ 			if (mem == NULL) {
+ 				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 				    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);

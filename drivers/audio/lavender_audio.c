@@ -2368,7 +2368,7 @@ glink_rx_one(void)
 							    adm_status, adm_copp);
 						}
 					} else if (a->opcode == ASM_CMDRSP_SHARED_MEM_MAP_REGIONS) {
-						if (a->token == 21) {
+						if (a->token >= 23 && a->token <= 29) {
 							asm_cap_mem_handle = w0;
 							printf("SWEET AUDIO: ASM cap mem handle %#x\n", w0);
 						} else {
@@ -2943,28 +2943,49 @@ audio_mic_init(void)
 #define AUDIO_DMA_SIZE 16384u
 
 static void
-audio_asm_map_mem(uint16_t port, uint64_t pa, uint32_t size, uint32_t token)
+audio_asm_map_mem(uint16_t src_port, uint64_t pa, uint32_t size,
+    uint32_t token_base, uint32_t *handle_out)
 {
-	struct {
-		uint16_t mem_pool_id;
-		uint16_t num_regions;
-		uint32_t property_flag;
-		uint32_t shm_addr_lsw;
-		uint32_t shm_addr_msw;
-		uint32_t mem_size_bytes;
-	} __attribute__((packed)) map = {
-		ADSP_MEMORY_MAP_SHMEM8_4K_POOL, 1, 0,
-		(uint32_t)(pa & 0xffffffffu), (uint32_t)(pa >> 32), size
+	/*
+	 * 0738: ASM_CMD_SHARED_MEM_MAP_REGIONS (0x10d92) is an ASM service-level
+	 * command and MUST be addressed to dest_port = 0 (NOT stream port 0x101/0x201,
+	 * which returned ADSP_EHANDLE = 8). Try standard SHMEM8_4K_POOL physical
+	 * first, then pool=0 physical, then virtual fallback if needed.
+	 */
+	static const struct {
+		uint16_t pool;
+		uint32_t prop;
+	} tries[] = {
+		{ ADSP_MEMORY_MAP_SHMEM8_4K_POOL, 0u },
+		{ 0u, 0u },
+		{ ADSP_MEMORY_MAP_SHMEM8_4K_POOL, 1u },
 	};
-	uint32_t ms;
 
-	printf("SWEET AUDIO: ASM map_mem port %#x pa %#llx size %u pool %u\n",
-	    port, (unsigned long long)pa, size, map.mem_pool_id);
-	(void)glink_send_apr_pkt(APR_SVC_ASM, port, port,
-	    ASM_CMD_SHARED_MEM_MAP_REGIONS, &map, sizeof(map), token);
-	for (ms = 0; ms < 500; ms += 10) {
-		while (glink_rx_one()) {}
-		audio_wait(10);
+	for (unsigned t = 0; t < sizeof(tries) / sizeof(tries[0]); t++) {
+		struct {
+			uint16_t mem_pool_id;
+			uint16_t num_regions;
+			uint32_t property_flag;
+			uint32_t shm_addr_lsw;
+			uint32_t shm_addr_msw;
+			uint32_t mem_size_bytes;
+		} __attribute__((packed)) map = {
+			tries[t].pool, 1, tries[t].prop,
+			(uint32_t)(pa & 0xffffffffu), (uint32_t)(pa >> 32), size
+		};
+		uint32_t ms;
+
+		printf("SWEET AUDIO: ASM map_mem dst 0 src %#x pa %#llx size %u pool %u prop %u\n",
+		    src_port, (unsigned long long)pa, size, map.mem_pool_id, map.property_flag);
+		(void)glink_send_apr_pkt(APR_SVC_ASM, src_port, 0,
+		    ASM_CMD_SHARED_MEM_MAP_REGIONS, &map, sizeof(map), token_base + t);
+		for (ms = 0; ms < 400 && *handle_out == 0; ms += 10) {
+			while (glink_rx_one()) {}
+			audio_wait(10);
+		}
+		if (*handle_out != 0) {
+			return;
+		}
 	}
 }
 
@@ -2996,7 +3017,7 @@ audio_pcm_write_chunk(const void *buf, uint32_t nbytes)
 	wr.buf_addr_msw = (uint32_t)(asm_play_pa >> 32);
 	wr.mem_map_handle = asm_play_mem_handle;
 	wr.buf_size = nbytes;
-	wr.flags = 0x80000000u; /* no timestamp */
+	wr.flags = 0u; /* 0738: bit 31 is TIMESTAMP_VALID; 0 = play immediately */
 	if (!glink_send_apr_pkt(APR_SVC_ASM, STREAM_PORT, STREAM_PORT,
 	    ASM_DATA_CMD_WRITE_V2, &wr, sizeof(wr), 30)) {
 		return EIO;
@@ -3109,11 +3130,11 @@ audio_dev_start(void)
 	audio_pm660l_enable_spk_mic();
 	audio_mic_init();
 	if (audio_contig(AUDIO_DMA_SIZE, &asm_play_va, &asm_play_pa) == 0) {
-		audio_asm_map_mem(STREAM_PORT, asm_play_pa, AUDIO_DMA_SIZE, 20);
+		audio_asm_map_mem(STREAM_PORT, asm_play_pa, AUDIO_DMA_SIZE, 20, &asm_play_mem_handle);
 		audio_ready_play = (asm_play_mem_handle != 0);
 	}
 	if (audio_contig(AUDIO_DMA_SIZE, &asm_cap_va, &asm_cap_pa) == 0) {
-		audio_asm_map_mem(CAPTURE_PORT, asm_cap_pa, AUDIO_DMA_SIZE, 21);
+		audio_asm_map_mem(CAPTURE_PORT, asm_cap_pa, AUDIO_DMA_SIZE, 23, &asm_cap_mem_handle);
 		audio_ready_cap = (asm_cap_mem_handle != 0);
 	}
 	if (audio_cdev_major < 0) {

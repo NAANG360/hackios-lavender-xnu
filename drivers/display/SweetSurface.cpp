@@ -98,7 +98,7 @@ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
 
 /* topaz scanout: at most 6 contiguous 16 MiB surfaces */
 #define SWEET_SCANOUT_SLOT      (16u << 20)
-#define SWEET_SCANOUT_SLOTS     6
+#define SWEET_SCANOUT_SLOTS     2
 static uint32_t sweet_scanout_used;             /* bit per slot, sweet_surface_lock */
 static uint32_t sweet_scanout_w[2], sweet_scanout_h[2];
 static int      sweet_scanout_enabled = -1;
@@ -841,12 +841,11 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 			    client_address->unsigned64BitValue(), used, s->width, s->height, s->pixelFormat, ret);
 		}
 	}
-	bool scanoutTried = false;
-	if (ret == kIOReturnSuccess && s->memory == NULL && sweet_scanout_eligible(s)) {
+	char creator_name[32];
+	proc_selfname(creator_name, sizeof(creator_name));
+	bool is_backboardd = (strcmp(creator_name, "backboardd") == 0);
+	if (ret == kIOReturnSuccess && s->memory == NULL && is_backboardd && sweet_scanout_eligible(s)) {
 		int slot = sweet_scanout_alloc_slot();
-		if (slot >= 0) {
-			scanoutTried = true;
-		}
 		if (slot >= 0) {
 			/*
 			 * Real RAM, physically contiguous and below 4 GiB (the display SMMU is
@@ -885,14 +884,11 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 		IOBufferMemoryDescriptor *mem = NULL;
 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
-#if defined(ARM64_BOARD_CONFIG_LAVENDER)
-			/* 0728: Do not retry a failing contiguous scan right after scanout alloc failed. */
-			if (!scanoutTried && s->allocSize <= SWEET_SCANOUT_SLOT) {
-				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
-				    s->allocSize, 0x00000000fffff000ull);
-			}
-#endif
+			/*
+			 * 0738: Non-scanout surfaces (SpringBoard snapshots, app textures) do NOT
+			 * need physically contiguous RAM. Skipping kIOMemoryPhysicallyContiguous
+			 * here eliminates vm_page_find_contiguous(num=617/622) + zone_gc stalls.
+			 */
 			if (mem == NULL) {
 				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 				    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);

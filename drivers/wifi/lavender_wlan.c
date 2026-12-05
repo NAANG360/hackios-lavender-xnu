@@ -3882,6 +3882,7 @@ static vm_offset_t wlan_gicd_va;
 static uint8_t *wlan_pool_va;
 static uint64_t wlan_pool_pa;
 static uint32_t wlan_pool_off;
+static uint32_t wlan_pool_size;
 
 static inline void
 mb(void)
@@ -3930,41 +3931,63 @@ wlan_mask_ce_spis(void)
 	printf("SWEET WLAN: masked 12 WCN3990 CE SPIs (413-418,420-425)\n");
 }
 
+static bool
+wlan_pool_ensure(void)
+{
+	static const uint32_t sizes[] = {
+		WLAN_DMA_POOL_SIZE, 6u * 1024u * 1024u, 4u * 1024u * 1024u, 2u * 1024u * 1024u
+	};
+	vm_offset_t cva = 0, ncva = 0;
+	uint32_t got = 0;
+	ppnum_t pn;
+
+	if (wlan_pool_va != NULL) {
+		return true;
+	}
+	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+		if (kmem_alloc_contig(kernel_map, &cva, sizes[i], 0xfffu, 0, 0,
+		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+			got = sizes[i];
+			break;
+		}
+	}
+	if (got == 0) {
+		printf("SWEET WLAN: contiguous DMA pool alloc failed (8/6/4/2 MiB)\n");
+		return false;
+	}
+	pn = pmap_find_phys(kernel_pmap, (addr64_t)cva);
+	if (pn == 0) {
+		printf("SWEET WLAN: DMA pool pmap_find_phys failed\n");
+		return false;
+	}
+	wlan_pool_pa = ptoa_64(pn);
+	flush_dcache64((addr64_t)wlan_pool_pa, got, TRUE);
+	ncva = ml_io_map_wcomb((vm_offset_t)wlan_pool_pa, got);
+	if (ncva == 0) {
+		printf("SWEET WLAN: DMA pool ml_io_map_wcomb failed\n");
+		return false;
+	}
+	wlan_pool_va = (uint8_t *)ncva;
+	wlan_pool_size = got;
+	wlan_pool_off = 0;
+	printf("SWEET WLAN: DMA pool %u MiB PA %llx (Normal-NC)\n",
+	    got >> 20, (unsigned long long)wlan_pool_pa);
+	return true;
+}
+
 static void *
 pool_alloc(uint64_t size, uint64_t *pa)
 {
 	uint32_t align = size >= 4096u ? 4096u : 64u;
 	uint32_t off;
 
-	if (wlan_pool_va == NULL) {
-		vm_offset_t cva = 0, ncva = 0;
-		ppnum_t pn;
-		if (kmem_alloc_contig(kernel_map, &cva, WLAN_DMA_POOL_SIZE, 0xfffu, 0, 0,
-		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-			printf("SWEET WLAN: 8 MiB contiguous DMA pool alloc failed\n");
-			return NULL;
-		}
-		pn = pmap_find_phys(kernel_pmap, (addr64_t)cva);
-		if (pn == 0) {
-			printf("SWEET WLAN: DMA pool pmap_find_phys failed\n");
-			return NULL;
-		}
-		wlan_pool_pa = ptoa_64(pn);
-		flush_dcache64((addr64_t)wlan_pool_pa, WLAN_DMA_POOL_SIZE, TRUE);
-		ncva = ml_io_map_wcomb((vm_offset_t)wlan_pool_pa, WLAN_DMA_POOL_SIZE);
-		if (ncva == 0) {
-			printf("SWEET WLAN: DMA pool ml_io_map_wcomb failed\n");
-			return NULL;
-		}
-		wlan_pool_va = (uint8_t *)ncva;
-		wlan_pool_off = 0;
-		printf("SWEET WLAN: DMA pool 8 MiB PA %llx (Normal-NC)\n",
-		    (unsigned long long)wlan_pool_pa);
+	if (!wlan_pool_ensure()) {
+		return NULL;
 	}
 	off = (wlan_pool_off + align - 1u) & ~(align - 1u);
-	if (off + size > WLAN_DMA_POOL_SIZE) {
+	if (off + size > wlan_pool_size) {
 		printf("SWEET WLAN: DMA pool exhausted (need %llu, used %u/%u)\n",
-		    (unsigned long long)size, off, WLAN_DMA_POOL_SIZE);
+		    (unsigned long long)size, off, wlan_pool_size);
 		return NULL;
 	}
 	wlan_pool_off = off + (uint32_t)size;
@@ -7055,6 +7078,14 @@ lavender_wlan_probe(void)
 	}
 	started = 1;
 	wlan_mode = on;
+	/*
+	 * 0738: Pre-reserve the contiguous WCN3990 DMA pool early at boot
+	 * before launchd/SpringBoard fragment RAM (~t=22 s), so ANOC2 SMMU
+	 * page table + CE rings + WMI/HTT allocations never fail at t=170 s.
+	 */
+	if (wlan_mode >= 4) {
+		(void)wlan_pool_ensure();
+	}
 	if (kernel_thread_start(lavender_wlan_thread, NULL, &thread) ==
 	    KERN_SUCCESS) {
 		thread_deallocate(thread);
