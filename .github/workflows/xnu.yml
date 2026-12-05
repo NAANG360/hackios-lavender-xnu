@@ -45,7 +45,7 @@ on:
         description: "Build iOS 16.7.16 HFSX sparse image for the userdata partition"
         type: boolean
         required: false
-        default: true
+        default: false
       userdata_size_mib:
         description: "Logical HFSX size in MiB (22208 MiB = 21.69 GiB fits 32 GB lavender userdata with 64 MiB headroom)"
         required: false
@@ -516,10 +516,10 @@ jobs:
             WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetwlan=$SWEETWLAN_STEP sweetwlandelay=6"
           fi
           if [ -n "$SWEETMODEM_STEP" ] && [ "$SWEETMODEM_STEP" != "0" ]; then
-            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetmodem=$SWEETMODEM_STEP sweetmodemdelay=130"
+            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetmodem=$SWEETMODEM_STEP sweetmodemdelay=55"
           fi
           if [ -n "$LAVAUD_STEP" ] && [ "$LAVAUD_STEP" != "0" ]; then
-            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS lavaud=$LAVAUD_STEP lavauddelay=75 lavaudforce=1 lavaudcopy=1"
+            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS lavaud=$LAVAUD_STEP lavauddelay=25 lavaudforce=1 lavaudcopy=1"
           fi
           # Preferred image: visible verbose boot text over the existing Apple
           # boot mark, with the persistent log ring (without cs_debug=2 log spam).

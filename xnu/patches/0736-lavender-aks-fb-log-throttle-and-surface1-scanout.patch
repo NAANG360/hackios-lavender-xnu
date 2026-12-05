@@ -1,0 +1,104 @@
+From: port_ios lavender
+Subject: [PATCH 0736] lavender: fix UI freeze/tearing (throttle AKS & FB logs, enable Surface 1 directPresent)
+
+1. iokit/Kernel/arm/SweetKeyStore.cpp:
+   - Throttle SWEET AKS externalMethod IOLog to errors and the first 16 calls
+     so Preferences (which polls sel 17 every 4 ms) does not wedge the kernel
+     console/eMMC log flusher.
+2. iokit/Kernel/arm/SweetSurface.cpp & iokit/Kernel/arm/SweetFramebuffer.cpp:
+   - Set scanoutPhys on sweet_surface_create_physical() (Surface 1 / fSurface)
+     and stop skipping fSurface in present() so every odd frame rendered by
+     backboardd into Surface 1 scans out cleanly via flipFrom() instead of
+     being dropped.
+   - Cut default SweetFramebuffer swap/layer-set logging from 2000 to 16 frames.
+---
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -315,10 +315,14 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		break;
+ 	}
+
+-	char name[32];
+-	proc_selfname(name, sizeof(name));
+-	IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
+-	    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
++	static uint32_t aks_log_count = 0;
++	if (ret != kIOReturnSuccess || aks_log_count < 16) {
++		aks_log_count++;
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
++		    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
++	}
+ 	return ret;
+ }
+ #endif /* SWEET */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -336,6 +336,7 @@
+ 	s->pixelFormat = pixelFormat;
+ 	s->allocSize = (uint32_t)round_page(bytesPerRow * height);
+ 	s->memory = IOMemoryDescriptor::withPhysicalAddress(phys, s->allocSize, kIODirectionInOut);
++	s->scanoutPhys = phys;
+ 	s->mapCache = kIOMapWriteCombineCache;
+ 	if (s->memory == NULL || !sweet_surface_publish(s)) {
+ 		s->release();
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -761,7 +761,7 @@
+ 	IOLockUnlock(fLock);
+ 	sweet_hold_set(dropped, false);
+ 	if (!sweet_fb_swap_log_ready) {
+-		uint32_t logn = 2000;
++		uint32_t logn = 16;
+ 		PE_parse_boot_argn("sweetfblog", &logn, sizeof(logn));
+ 		sweet_fb_swap_log_budget = logn;
+ 		sweet_fb_swap_log_ready = true;
+@@ -777,12 +777,14 @@
+ 		}
+ 	}
+ 	if (layersChanged) {
+-		IOLog("SWEET FB: layer set mask 0x%x ids %u %u %u %u (swap %llu)\n",
+-		    mask, ids[0], ids[1], ids[2], ids[3], n);
++		if (n <= sweet_fb_swap_log_budget) {
++			IOLog("SWEET FB: layer set mask 0x%x ids %u %u %u %u (swap %llu)\n",
++			    mask, ids[0], ids[1], ids[2], ids[3], n);
++		}
+ 		sweet_fb_swap_last_mask = mask;
+ 		memcpy(sweet_fb_swap_last_ids, ids, sizeof(ids));
+ 	}
+-	if (n <= sweet_fb_swap_log_budget || (n % 256) == 0) {
++	if (n <= sweet_fb_swap_log_budget || (n % 512) == 0) {
+ 		IOLog("SWEET FB: swap %llu\n", n);
+ 	}
+ }
+@@ -1202,7 +1204,7 @@
+ 			}
+ 			ldx -= fOffX;
+ 			ldy -= fOffY;
+-			bool covers = ls != fSurface && ls->memory != NULL && ls->bytesPerElement == 4 &&
++			bool covers = ls->memory != NULL && ls->bytesPerElement == 4 &&
+ 			    ls->elementWidth == 1 && ls->elementHeight == 1 &&
+ 			    ldx <= 0 && ldy <= 0 &&
+ 			    ldx + lw >= (int32_t)fWidth && ldy + lh >= (int32_t)fHeight;
+@@ -1249,16 +1251,7 @@
+ 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
+-		/*
+-		 * 0731: Always skip fSurface (Surface 1, backed by frozen boot fPixels
+-		 * at 0x9d400000). Under MDP5 double-buffering (fFlip[0] != NULL),
+-		 * fPixels is never updated by present()/directPresent(), so blitting
+-		 * fSurface overwrote backBuffer() with the stale boot console.
+-		 * Excluding fSurface from fullCover above ensures dst is seeded from
+-		 * fFlip[fFlipIdx] whenever a swap only submits fSurface.
+-		 */
+-		if (s == NULL || s == fSurface) {
+-			OSSafeReleaseNULL(s);
++		if (s == NULL) {
+ 			continue;
+ 		}
+ 		uintptr_t src = s->kernelAddress();

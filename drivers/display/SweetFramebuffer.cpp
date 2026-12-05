@@ -761,7 +761,7 @@ AppleCLCD::swap(const uint8_t *rec)
 	IOLockUnlock(fLock);
 	sweet_hold_set(dropped, false);
 	if (!sweet_fb_swap_log_ready) {
-		uint32_t logn = 2000;
+		uint32_t logn = 16;
 		PE_parse_boot_argn("sweetfblog", &logn, sizeof(logn));
 		sweet_fb_swap_log_budget = logn;
 		sweet_fb_swap_log_ready = true;
@@ -777,12 +777,14 @@ AppleCLCD::swap(const uint8_t *rec)
 		}
 	}
 	if (layersChanged) {
-		IOLog("SWEET FB: layer set mask 0x%x ids %u %u %u %u (swap %llu)\n",
-		    mask, ids[0], ids[1], ids[2], ids[3], n);
+		if (n <= sweet_fb_swap_log_budget) {
+			IOLog("SWEET FB: layer set mask 0x%x ids %u %u %u %u (swap %llu)\n",
+			    mask, ids[0], ids[1], ids[2], ids[3], n);
+		}
 		sweet_fb_swap_last_mask = mask;
 		memcpy(sweet_fb_swap_last_ids, ids, sizeof(ids));
 	}
-	if (n <= sweet_fb_swap_log_budget || (n % 256) == 0) {
+	if (n <= sweet_fb_swap_log_budget || (n % 512) == 0) {
 		IOLog("SWEET FB: swap %llu\n", n);
 	}
 }
@@ -1202,7 +1204,7 @@ AppleCLCD::present(const uint8_t *rec)
 			}
 			ldx -= fOffX;
 			ldy -= fOffY;
-			bool covers = ls != fSurface && ls->memory != NULL && ls->bytesPerElement == 4 &&
+			bool covers = ls->memory != NULL && ls->bytesPerElement == 4 &&
 			    ls->elementWidth == 1 && ls->elementHeight == 1 &&
 			    ldx <= 0 && ldy <= 0 &&
 			    ldx + lw >= (int32_t)fWidth && ldy + lh >= (int32_t)fHeight;
@@ -1249,16 +1251,7 @@ AppleCLCD::present(const uint8_t *rec)
 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
 			    get32(a, 12), dx, dy, w, h);
 		}
-		/*
-		 * 0731: Always skip fSurface (Surface 1, backed by frozen boot fPixels
-		 * at 0x9d400000). Under MDP5 double-buffering (fFlip[0] != NULL),
-		 * fPixels is never updated by present()/directPresent(), so blitting
-		 * fSurface overwrote backBuffer() with the stale boot console.
-		 * Excluding fSurface from fullCover above ensures dst is seeded from
-		 * fFlip[fFlipIdx] whenever a swap only submits fSurface.
-		 */
-		if (s == NULL || s == fSurface) {
-			OSSafeReleaseNULL(s);
+		if (s == NULL) {
 			continue;
 		}
 		uintptr_t src = s->kernelAddress();
