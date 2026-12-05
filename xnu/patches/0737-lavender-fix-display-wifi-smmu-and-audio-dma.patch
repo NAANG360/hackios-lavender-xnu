@@ -1,0 +1,316 @@
+From: port_ios lavender
+Subject: [PATCH 0737] lavender: fix display console overlay, Wi-Fi ANOC2 SMMU hang, and audio ASM DMA/mic
+
+1. Display (SweetSurface.cpp, SweetFramebuffer.cpp):
+   - Remove scanoutPhys on fSurface (0x9d400000 boot console) and restore the
+     fSurface skip in directPresent()/present() so alternating Surface 1 swaps
+     never blit the frozen boot console over the 60 fps iOS UI.
+2. Wi-Fi (lavender_wlan.c):
+   - Remove GR0 0x70 (sTLBGSYNC) writes in anoc2_smmu_identity() which wedged
+     the bus/thread on SDM660 qcom,smmu-v2 right after mission mode.
+   - Fall back from S2CR bypass to a real Stage-1 1:1 8x1GB identity page
+     table (M=1, matching lavender_gpu.c) on the highest unused context bank
+     using per-CB TLBIALL/TLBSYNC so ce_start() and WMI/en0 run immediately.
+3. Audio (lavender_audio.c):
+   - Fix ASM_CMD_SHARED_MEM_MAP_REGIONS (0x10d92) error 8 by setting
+     mem_pool_id = ADSP_MEMORY_MAP_SHMEM8_4K_POOL (3) instead of 0.
+   - Fix mic capture ASM_STREAM_CMD_OPEN_READ_V3 (0x10db4) error 1 by using
+     the 20-byte struct with src_endpointype=0 and sending
+     ASM_STREAM_CMD_SET_ENCDEC_PARAM (48 kHz 16-bit mono PCM).
+   - Skip the diagnostic 0xf070 SPMI spare write at lavaud>=13 and add retry
+     on PM660L codec init writes to avoid SPMI arbiter clashes with SWEET KEYS.
+---
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -336,7 +336,6 @@
+ 	s->pixelFormat = pixelFormat;
+ 	s->allocSize = (uint32_t)round_page(bytesPerRow * height);
+ 	s->memory = IOMemoryDescriptor::withPhysicalAddress(phys, s->allocSize, kIODirectionInOut);
+-	s->scanoutPhys = phys;
+ 	s->mapCache = kIOMapWriteCombineCache;
+ 	if (s->memory == NULL || !sweet_surface_publish(s)) {
+ 		s->release();
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1088,6 +1088,16 @@
+ 	if (s == NULL) {
+ 		return false;
+ 	}
++	/*
++	 * 0732/0737: Never blit frozen fSurface (Surface 1 / 0x9d400000 boot console
++	 * carve-out) when MDP5 double-buffering is active. Returning true keeps the
++	 * current front buffer on screen without flashing the boot console or
++	 * wasting a 10 MB copy on alternating Surface 1 swaps.
++	 */
++	if (s == fSurface && fFlip[0] != NULL) {
++		s->release();
++		return true;
++	}
+ 	bool ok = false;
+ 	if (s->scanoutPhys != 0 && s->bytesPerElement == 4 &&
+ 	    s->width >= fWidth && s->height >= fHeight) {
+@@ -1204,7 +1214,7 @@
+ 			}
+ 			ldx -= fOffX;
+ 			ldy -= fOffY;
+-			bool covers = ls->memory != NULL && ls->bytesPerElement == 4 &&
++			bool covers = ls != fSurface && ls->memory != NULL && ls->bytesPerElement == 4 &&
+ 			    ls->elementWidth == 1 && ls->elementHeight == 1 &&
+ 			    ldx <= 0 && ldy <= 0 &&
+ 			    ldx + lw >= (int32_t)fWidth && ldy + lh >= (int32_t)fHeight;
+@@ -1251,7 +1261,8 @@
+ 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
+-		if (s == NULL) {
++		if (s == NULL || s == fSurface) {
++			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
+ 		uintptr_t src = s->kernelAddress();
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -3989,8 +3989,9 @@
+ 	volatile uint8_t *s = (volatile uint8_t *)ml_io_map(ANOC2_PA, ANOC2_SIZE);
+ 	uint32_t cr0, id0, id1, nsmr, ncb, psize, npage;
+ 	uint32_t slot = ~0u, cb = ~0u, smr, s2cr, n;
+-	uint64_t used = 0;
++	uint64_t used = 0, pt_pa = 0;
+ 	volatile uint8_t *gr1, *cbp;
++	volatile uint64_t *pt;
+ 	bool ok;
+ 
+ 	if (s == NULL) {
+@@ -4008,17 +4009,17 @@
+ 	    cr0, id0, id1, nsmr, ncb, psize, npage);
+ 	for (uint32_t i = 0; i < nsmr && i < 128u; i++) {
+ 		smr = r32(s, 0x800u + 4u * i);
+-		s2cr = r32(s, 0xC00u + 4u * i);
+ 		if ((smr >> 31) != 0) {
++			s2cr = r32(s, 0xC00u + 4u * i);
+ 			printf("SWEET WLAN: anoc2 SMR[%u]=%08x S2CR=%08x\n", i, smr, s2cr);
+-		}
+-		if ((smr >> 31) != 0 && smmu_sid_match(smr, sid, mask)) {
++			if (smmu_sid_match(smr, sid, mask)) {
++				slot = i;
++			}
++			if (((s2cr >> 16) & 3u) == 0) {
++				used |= 1ull << (s2cr & 0x3Fu);
++			}
++		} else if (slot == ~0u) {
+ 			slot = i;
+-		} else if ((smr >> 31) == 0 && slot == ~0u) {
+-			slot = i;
+-		}
+-		if ((smr >> 31) != 0 && ((s2cr >> 16) & 3u) == 0) {
+-			used |= 1ull << (s2cr & 0x3Fu);
+ 		}
+ 	}
+ 	if (slot == ~0u) {
+@@ -4026,24 +4027,25 @@
+ 		return false;
+ 	}
+ 	/*
+-	 * 0732: Try S2CR BYPASS (TYPE=1, 0x00010000) first so we never touch
+-	 * TZ/XPU-locked low context banks (CB4 wedged the bus on SDM660).
++	 * 0737: NEVER write GR0 0x70 (sTLBGSYNC) on SDM660 qcom,smmu-v2 — it
++	 * wedges the bus/thread. Test S2CR BYPASS directly like lavender_gpu.c,
++	 * then fall back to a Stage-1 1:1 identity page table (M=1) on the top
++	 * unused context bank using per-CB TLBIALL/TLBSYNC.
+ 	 */
++	printf("SWEET WLAN: anoc2 %s trying BYPASS on SMR%u (sid %x mask %x)\n",
++	    name, slot, sid, mask);
++	w32(s, 0x800u + 4u * slot, (1u << 31) | (mask << 16) | sid);
+ 	w32(s, 0xC00u + 4u * slot, (1u << 16));
+-	w32(s, 0x800u + 4u * slot, (1u << 31) | (mask << 16) | sid);
+-	w32(s, 0x70u, 0u);
+-	for (n = 0; n < 100000u && (r32(s, 0x74u) & 1u) != 0; n++) {
+-		delay(1);
+-	}
++	mb();
+ 	smr = r32(s, 0x800u + 4u * slot);
+ 	s2cr = r32(s, 0xC00u + 4u * slot);
+ 	if ((smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) &&
+ 	    ((s2cr >> 16) & 3u) == 1u) {
+-		printf("SWEET WLAN: anoc2 %s BYPASS (sid %x mask %x) SMR%u: SMR %08x S2CR %08x -> OK\n",
+-		    name, sid, mask, slot, smr, s2cr);
++		printf("SWEET WLAN: anoc2 %s BYPASS SMR%u: SMR %08x S2CR %08x -> OK\n",
++		    name, slot, smr, s2cr);
+ 		return true;
+ 	}
+-	printf("SWEET WLAN: anoc2 %s bypass readback SMR %08x S2CR %08x, trying top CB\n",
++	printf("SWEET WLAN: anoc2 %s bypass readback SMR %08x S2CR %08x, building S1 1:1 table\n",
+ 	    name, smr, s2cr);
+ 	for (int32_t i = (int32_t)(ncb < 64u ? ncb : 64u) - 1; i >= 4; i--) {
+ 		if ((used & (1ull << (uint32_t)i)) == 0) {
+@@ -4055,31 +4057,46 @@
+ 		printf("SWEET WLAN: anoc2 smmu no free CB (slot %u cb %u)\n", slot, cb);
+ 		return false;
+ 	}
++	pt = (volatile uint64_t *)pool_alloc(0x1000u, &pt_pa);
++	if (pt == NULL) {
++		printf("SWEET WLAN: anoc2 smmu page table alloc failed\n");
++		return false;
++	}
++	for (uint32_t i = 0; i < 8u; i++) {
++		/* 1 GB block: VA = PA, AF, inner shareable, attr index 0 (WB), valid */
++		pt[i] = ((uint64_t)i << 30) | (1ull << 10) | (3ull << 8) | 1ull;
++	}
++	mb();
++	flush_dcache64((addr64_t)pt_pa, 0x1000u, TRUE);
+ 	gr1 = s + psize;
+ 	cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
+-	printf("SWEET WLAN: anoc2 programming CB%u at off %#llx\n",
+-	    cb, (unsigned long long)((uint64_t)npage * psize + (uint64_t)cb * psize));
+-	w32(cbp, 0x58u, 0xFFFFFFFFu);
+-	w32(cbp, 0x20u, 0u);
+-	w32(cbp, 0x24u, 0u);
+-	w32(cbp, 0x30u, 0u);
+-	w32(cbp, 0x10u, 0u);
+-	w32(cbp, 0x38u, 0u);
+-	w32(cbp, 0x3Cu, 0u);
+-	w32(gr1, 0x800u + 4u * cb, CB_CLONE_CBA2R);
+-	w32(gr1, 0x000u + 4u * cb, CB_CLONE_CBAR);
+-	w32(cbp, 0x0u, CB_CLONE_SCTLR);
++	printf("SWEET WLAN: anoc2 programming CB%u at off %#llx pt_pa %#llx\n",
++	    cb, (unsigned long long)((uint64_t)npage * psize + (uint64_t)cb * psize),
++	    (unsigned long long)pt_pa);
++	w32(gr1, 0x800u + 4u * cb, 1u);                /* CBA2R: VA64 */
++	w32(gr1, 0x000u + 4u * cb, (1u << 16));        /* CBAR: S1 translate, S2 bypass */
++	w32(cbp, 0x10u, 0x1u);                         /* TCR2: 36-bit output */
++	w32(cbp, 0x30u, 25u | (2u << 16) | (1u << 8) | (1u << 10) | (3u << 12));
++	w32(cbp, 0x38u, 0xffu);                        /* MAIR0: Normal WB */
++	w32(cbp, 0x3Cu, 0u);                           /* MAIR1 */
++	w32(cbp, 0x20u, (uint32_t)(pt_pa & 0xFFFFFFFFu));
++	w32(cbp, 0x24u, (uint32_t)(pt_pa >> 32));
++	w32(cbp, 0x58u, 0xFFFFFFFFu);                  /* FSR clear */
++	w32(cbp, 0x618u, 0u);                          /* CB_TLBIALL */
++	w32(cbp, 0x7F0u, 0u);                          /* CB_TLBSYNC */
++	for (n = 0; n < 1000u && (r32(cbp, 0x7F4u) & 1u) != 0; n++) {
++		delay(1);
++	}
++	/* M | TRE | AFE | CFRE | CFIE: translate, report faults, no stalling */
++	w32(cbp, 0x0u, (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6));
+ 	w32(s, 0xC00u + 4u * slot, cb);
+ 	w32(s, 0x800u + 4u * slot, (1u << 31) | (mask << 16) | sid);
+-	w32(s, 0x70u, 0u);
+-	for (n = 0; n < 100000u && (r32(s, 0x74u) & 1u) != 0; n++) {
+-		delay(1);
+-	}
++	mb();
+ 	smr = r32(s, 0x800u + 4u * slot);
+ 	s2cr = r32(s, 0xC00u + 4u * slot);
+ 	ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) &&
+ 	     ((s2cr >> 16) & 3u) == 0 && (s2cr & 0x3Fu) == cb;
+-	printf("SWEET WLAN: anoc2 %s identity (sid %x mask %x) CB%u SMR%u: SMR %08x S2CR %08x SCTLR %08x -> %s\n",
++	printf("SWEET WLAN: anoc2 %s S1 identity (sid %x mask %x) CB%u SMR%u: SMR %08x S2CR %08x SCTLR %08x -> %s\n",
+ 	    name, sid, mask, cb, slot, smr, s2cr, r32(cbp, 0x0u), ok ? "OK" : "NOT as written");
+ 	return ok;
+ }
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -339,8 +339,11 @@
+ #define ADM_CMD_MATRIX_MAP_ROUTINGS_V5 0x00010325u
+ #define ADM_MATRIX_AUDIO_RX            0u
+ #define ADM_MATRIX_AUDIO_TX            1u
++#define ADSP_MEMORY_MAP_SHMEM8_4K_POOL    3u
+ #define ASM_CMD_SHARED_MEM_MAP_REGIONS    0x00010D92u
+ #define ASM_CMDRSP_SHARED_MEM_MAP_REGIONS 0x00010D93u
++#define ASM_STREAM_CMD_SET_ENCDEC_PARAM   0x00010C10u
++#define ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2 0x00010DA3u
+ #define ASM_STREAM_CMD_OPEN_WRITE_V3   0x00010DB3u
+ #define ASM_STREAM_CMD_OPEN_READ_V3    0x00010DB4u
+ #define ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2 0x00010D98u
+@@ -2762,9 +2765,17 @@
+ 
+ 	for (uint32_t i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+ 		uint8_t before = 0, after = 0;
+-		(void)sweet_spmi_lavender_read(3, 0xf000u + seq[i].reg, &before);
+-		if (sweet_spmi_lavender_write(3, 0xf000u + seq[i].reg,
+-		    (uint8_t)(before | seq[i].val)) == 0) {
++		int rerr = -1, werr = -1;
++		for (int t = 0; t < 3 && rerr != 0; t++) {
++			rerr = sweet_spmi_lavender_read(3, 0xf000u + seq[i].reg, &before);
++			if (rerr != 0) audio_wait(5);
++		}
++		for (int t = 0; t < 3 && werr != 0; t++) {
++			werr = sweet_spmi_lavender_write(3, 0xf000u + seq[i].reg,
++			    (uint8_t)(before | seq[i].val));
++			if (werr != 0) audio_wait(5);
++		}
++		if (werr == 0) {
+ 			(void)sweet_spmi_lavender_read(3, 0xf000u + seq[i].reg, &after);
+ 			ok++;
+ 		}
+@@ -2808,10 +2819,28 @@
+ 		uint8_t map[8];
+ 	} __attribute__((packed)) adm_open;
+ 	struct {
+-		uint32_t mode_flags, enc_cfg_id, topology;
++		uint32_t mode_flags;
++		uint32_t src_endpointype;
++		uint32_t preprocopo_id;
++		uint32_t enc_cfg_id;
+ 		uint16_t bits_per_sample, reserved;
+ 	} __attribute__((packed)) asm_open = {
+-		0, ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2, ASM_TOPOLOGY_NONE, 16, 0
++		0, 0, ASM_TOPOLOGY_NONE, ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2, 16, 0
++	};
++	struct {
++		uint32_t param_id;
++		uint32_t param_size;
++		uint32_t frames_per_buf;
++		uint32_t enc_cfg_blk_size;
++		uint16_t num_channels;
++		uint16_t bits_per_sample;
++		uint32_t sample_rate;
++		uint16_t is_signed;
++		uint16_t reserved;
++		uint8_t  channel_mapping[8];
++	} __attribute__((packed)) enc_cfg = {
++		ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2, 28,
++		0, 20, 1, 16, 48000, 1, 0, { 4, 0, 0, 0, 0, 0, 0, 0 }
+ 	};
+ 	struct {
+ 		uint32_t matrix, sessions;
+@@ -2896,6 +2925,12 @@
+ 		audio_wait(10);
+ 	}
+ 	(void)glink_send_apr_pkt(APR_SVC_ASM, CAPTURE_PORT, CAPTURE_PORT,
++	    ASM_STREAM_CMD_SET_ENCDEC_PARAM, &enc_cfg, sizeof(enc_cfg), 19);
++	for (ms = 0; ms < 300; ms += 10) {
++		while (glink_rx_one()) {}
++		audio_wait(10);
++	}
++	(void)glink_send_apr_pkt(APR_SVC_ASM, CAPTURE_PORT, CAPTURE_PORT,
+ 	    ASM_SESSION_CMD_RUN_V2, run, sizeof(run), 18);
+ 	for (ms = 0; ms < 300; ms += 10) {
+ 		while (glink_rx_one()) {}
+@@ -2918,10 +2953,13 @@
+ 		uint32_t shm_addr_msw;
+ 		uint32_t mem_size_bytes;
+ 	} __attribute__((packed)) map = {
+-		0, 1, 0, (uint32_t)(pa & 0xffffffffu), (uint32_t)(pa >> 32), size
++		ADSP_MEMORY_MAP_SHMEM8_4K_POOL, 1, 0,
++		(uint32_t)(pa & 0xffffffffu), (uint32_t)(pa >> 32), size
+ 	};
+ 	uint32_t ms;
+ 
++	printf("SWEET AUDIO: ASM map_mem port %#x pa %#llx size %u pool %u\n",
++	    port, (unsigned long long)pa, size, map.mem_pool_id);
+ 	(void)glink_send_apr_pkt(APR_SVC_ASM, port, port,
+ 	    ASM_CMD_SHARED_MEM_MAP_REGIONS, &map, sizeof(map), token);
+ 	for (ms = 0; ms < 500; ms += 10) {
+@@ -3155,7 +3193,7 @@
+ 	uint8_t orig = 0, after = 0, restored = 0;
+ 	int err;
+ 
+-	if (audio_step < 9) {
++	if (audio_step < 9 || audio_step >= 13) {
+ 		return;
+ 	}
+ 	audio_announce("PM660L spare write/read-back/restore (SID 3 0xf070)");

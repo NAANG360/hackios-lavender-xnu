@@ -339,8 +339,11 @@ struct smp2p_entry {
 #define ADM_CMD_MATRIX_MAP_ROUTINGS_V5 0x00010325u
 #define ADM_MATRIX_AUDIO_RX            0u
 #define ADM_MATRIX_AUDIO_TX            1u
+#define ADSP_MEMORY_MAP_SHMEM8_4K_POOL    3u
 #define ASM_CMD_SHARED_MEM_MAP_REGIONS    0x00010D92u
 #define ASM_CMDRSP_SHARED_MEM_MAP_REGIONS 0x00010D93u
+#define ASM_STREAM_CMD_SET_ENCDEC_PARAM   0x00010C10u
+#define ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2 0x00010DA3u
 #define ASM_STREAM_CMD_OPEN_WRITE_V3   0x00010DB3u
 #define ASM_STREAM_CMD_OPEN_READ_V3    0x00010DB4u
 #define ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2 0x00010D98u
@@ -2762,9 +2765,17 @@ audio_pm660l_enable_spk_mic(void)
 
 	for (uint32_t i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
 		uint8_t before = 0, after = 0;
-		(void)sweet_spmi_lavender_read(3, 0xf000u + seq[i].reg, &before);
-		if (sweet_spmi_lavender_write(3, 0xf000u + seq[i].reg,
-		    (uint8_t)(before | seq[i].val)) == 0) {
+		int rerr = -1, werr = -1;
+		for (int t = 0; t < 3 && rerr != 0; t++) {
+			rerr = sweet_spmi_lavender_read(3, 0xf000u + seq[i].reg, &before);
+			if (rerr != 0) audio_wait(5);
+		}
+		for (int t = 0; t < 3 && werr != 0; t++) {
+			werr = sweet_spmi_lavender_write(3, 0xf000u + seq[i].reg,
+			    (uint8_t)(before | seq[i].val));
+			if (werr != 0) audio_wait(5);
+		}
+		if (werr == 0) {
 			(void)sweet_spmi_lavender_read(3, 0xf000u + seq[i].reg, &after);
 			ok++;
 		}
@@ -2808,10 +2819,28 @@ audio_mic_init(void)
 		uint8_t map[8];
 	} __attribute__((packed)) adm_open;
 	struct {
-		uint32_t mode_flags, enc_cfg_id, topology;
+		uint32_t mode_flags;
+		uint32_t src_endpointype;
+		uint32_t preprocopo_id;
+		uint32_t enc_cfg_id;
 		uint16_t bits_per_sample, reserved;
 	} __attribute__((packed)) asm_open = {
-		0, ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2, ASM_TOPOLOGY_NONE, 16, 0
+		0, 0, ASM_TOPOLOGY_NONE, ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2, 16, 0
+	};
+	struct {
+		uint32_t param_id;
+		uint32_t param_size;
+		uint32_t frames_per_buf;
+		uint32_t enc_cfg_blk_size;
+		uint16_t num_channels;
+		uint16_t bits_per_sample;
+		uint32_t sample_rate;
+		uint16_t is_signed;
+		uint16_t reserved;
+		uint8_t  channel_mapping[8];
+	} __attribute__((packed)) enc_cfg = {
+		ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2, 28,
+		0, 20, 1, 16, 48000, 1, 0, { 4, 0, 0, 0, 0, 0, 0, 0 }
 	};
 	struct {
 		uint32_t matrix, sessions;
@@ -2896,6 +2925,12 @@ audio_mic_init(void)
 		audio_wait(10);
 	}
 	(void)glink_send_apr_pkt(APR_SVC_ASM, CAPTURE_PORT, CAPTURE_PORT,
+	    ASM_STREAM_CMD_SET_ENCDEC_PARAM, &enc_cfg, sizeof(enc_cfg), 19);
+	for (ms = 0; ms < 300; ms += 10) {
+		while (glink_rx_one()) {}
+		audio_wait(10);
+	}
+	(void)glink_send_apr_pkt(APR_SVC_ASM, CAPTURE_PORT, CAPTURE_PORT,
 	    ASM_SESSION_CMD_RUN_V2, run, sizeof(run), 18);
 	for (ms = 0; ms < 300; ms += 10) {
 		while (glink_rx_one()) {}
@@ -2918,10 +2953,13 @@ audio_asm_map_mem(uint16_t port, uint64_t pa, uint32_t size, uint32_t token)
 		uint32_t shm_addr_msw;
 		uint32_t mem_size_bytes;
 	} __attribute__((packed)) map = {
-		0, 1, 0, (uint32_t)(pa & 0xffffffffu), (uint32_t)(pa >> 32), size
+		ADSP_MEMORY_MAP_SHMEM8_4K_POOL, 1, 0,
+		(uint32_t)(pa & 0xffffffffu), (uint32_t)(pa >> 32), size
 	};
 	uint32_t ms;
 
+	printf("SWEET AUDIO: ASM map_mem port %#x pa %#llx size %u pool %u\n",
+	    port, (unsigned long long)pa, size, map.mem_pool_id);
 	(void)glink_send_apr_pkt(APR_SVC_ASM, port, port,
 	    ASM_CMD_SHARED_MEM_MAP_REGIONS, &map, sizeof(map), token);
 	for (ms = 0; ms < 500; ms += 10) {
@@ -3155,7 +3193,7 @@ audio_pm660l_write(void)
 	uint8_t orig = 0, after = 0, restored = 0;
 	int err;
 
-	if (audio_step < 9) {
+	if (audio_step < 9 || audio_step >= 13) {
 		return;
 	}
 	audio_announce("PM660L spare write/read-back/restore (SID 3 0xf070)");

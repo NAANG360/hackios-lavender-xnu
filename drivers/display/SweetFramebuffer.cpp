@@ -1088,6 +1088,16 @@ AppleCLCD::directPresent(const uint8_t *rec)
 	if (s == NULL) {
 		return false;
 	}
+	/*
+	 * 0732/0737: Never blit frozen fSurface (Surface 1 / 0x9d400000 boot console
+	 * carve-out) when MDP5 double-buffering is active. Returning true keeps the
+	 * current front buffer on screen without flashing the boot console or
+	 * wasting a 10 MB copy on alternating Surface 1 swaps.
+	 */
+	if (s == fSurface && fFlip[0] != NULL) {
+		s->release();
+		return true;
+	}
 	bool ok = false;
 	if (s->scanoutPhys != 0 && s->bytesPerElement == 4 &&
 	    s->width >= fWidth && s->height >= fHeight) {
@@ -1204,7 +1214,7 @@ AppleCLCD::present(const uint8_t *rec)
 			}
 			ldx -= fOffX;
 			ldy -= fOffY;
-			bool covers = ls->memory != NULL && ls->bytesPerElement == 4 &&
+			bool covers = ls != fSurface && ls->memory != NULL && ls->bytesPerElement == 4 &&
 			    ls->elementWidth == 1 && ls->elementHeight == 1 &&
 			    ldx <= 0 && ldy <= 0 &&
 			    ldx + lw >= (int32_t)fWidth && ldy + lh >= (int32_t)fHeight;
@@ -1251,7 +1261,8 @@ AppleCLCD::present(const uint8_t *rec)
 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
 			    get32(a, 12), dx, dy, w, h);
 		}
-		if (s == NULL) {
+		if (s == NULL || s == fSurface) {
+			OSSafeReleaseNULL(s);
 			continue;
 		}
 		uintptr_t src = s->kernelAddress();

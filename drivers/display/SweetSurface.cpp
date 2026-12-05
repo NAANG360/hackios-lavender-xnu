@@ -336,7 +336,6 @@ sweet_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
 	s->pixelFormat = pixelFormat;
 	s->allocSize = (uint32_t)round_page(bytesPerRow * height);
 	s->memory = IOMemoryDescriptor::withPhysicalAddress(phys, s->allocSize, kIODirectionInOut);
-	s->scanoutPhys = phys;
 	s->mapCache = kIOMapWriteCombineCache;
 	if (s->memory == NULL || !sweet_surface_publish(s)) {
 		s->release();

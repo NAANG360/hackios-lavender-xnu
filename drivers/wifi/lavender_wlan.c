@@ -3989,8 +3989,9 @@ anoc2_smmu_identity(uint32_t sid, uint32_t mask, const char *name)
 	volatile uint8_t *s = (volatile uint8_t *)ml_io_map(ANOC2_PA, ANOC2_SIZE);
 	uint32_t cr0, id0, id1, nsmr, ncb, psize, npage;
 	uint32_t slot = ~0u, cb = ~0u, smr, s2cr, n;
-	uint64_t used = 0;
+	uint64_t used = 0, pt_pa = 0;
 	volatile uint8_t *gr1, *cbp;
+	volatile uint64_t *pt;
 	bool ok;
 
 	if (s == NULL) {
@@ -4008,17 +4009,17 @@ anoc2_smmu_identity(uint32_t sid, uint32_t mask, const char *name)
 	    cr0, id0, id1, nsmr, ncb, psize, npage);
 	for (uint32_t i = 0; i < nsmr && i < 128u; i++) {
 		smr = r32(s, 0x800u + 4u * i);
-		s2cr = r32(s, 0xC00u + 4u * i);
 		if ((smr >> 31) != 0) {
+			s2cr = r32(s, 0xC00u + 4u * i);
 			printf("SWEET WLAN: anoc2 SMR[%u]=%08x S2CR=%08x\n", i, smr, s2cr);
-		}
-		if ((smr >> 31) != 0 && smmu_sid_match(smr, sid, mask)) {
+			if (smmu_sid_match(smr, sid, mask)) {
+				slot = i;
+			}
+			if (((s2cr >> 16) & 3u) == 0) {
+				used |= 1ull << (s2cr & 0x3Fu);
+			}
+		} else if (slot == ~0u) {
 			slot = i;
-		} else if ((smr >> 31) == 0 && slot == ~0u) {
-			slot = i;
-		}
-		if ((smr >> 31) != 0 && ((s2cr >> 16) & 3u) == 0) {
-			used |= 1ull << (s2cr & 0x3Fu);
 		}
 	}
 	if (slot == ~0u) {
@@ -4026,24 +4027,25 @@ anoc2_smmu_identity(uint32_t sid, uint32_t mask, const char *name)
 		return false;
 	}
 	/*
-	 * 0732: Try S2CR BYPASS (TYPE=1, 0x00010000) first so we never touch
-	 * TZ/XPU-locked low context banks (CB4 wedged the bus on SDM660).
+	 * 0737: NEVER write GR0 0x70 (sTLBGSYNC) on SDM660 qcom,smmu-v2 — it
+	 * wedges the bus/thread. Test S2CR BYPASS directly like lavender_gpu.c,
+	 * then fall back to a Stage-1 1:1 identity page table (M=1) on the top
+	 * unused context bank using per-CB TLBIALL/TLBSYNC.
 	 */
-	w32(s, 0xC00u + 4u * slot, (1u << 16));
+	printf("SWEET WLAN: anoc2 %s trying BYPASS on SMR%u (sid %x mask %x)\n",
+	    name, slot, sid, mask);
 	w32(s, 0x800u + 4u * slot, (1u << 31) | (mask << 16) | sid);
-	w32(s, 0x70u, 0u);
-	for (n = 0; n < 100000u && (r32(s, 0x74u) & 1u) != 0; n++) {
-		delay(1);
-	}
+	w32(s, 0xC00u + 4u * slot, (1u << 16));
+	mb();
 	smr = r32(s, 0x800u + 4u * slot);
 	s2cr = r32(s, 0xC00u + 4u * slot);
 	if ((smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) &&
 	    ((s2cr >> 16) & 3u) == 1u) {
-		printf("SWEET WLAN: anoc2 %s BYPASS (sid %x mask %x) SMR%u: SMR %08x S2CR %08x -> OK\n",
-		    name, sid, mask, slot, smr, s2cr);
+		printf("SWEET WLAN: anoc2 %s BYPASS SMR%u: SMR %08x S2CR %08x -> OK\n",
+		    name, slot, smr, s2cr);
 		return true;
 	}
-	printf("SWEET WLAN: anoc2 %s bypass readback SMR %08x S2CR %08x, trying top CB\n",
+	printf("SWEET WLAN: anoc2 %s bypass readback SMR %08x S2CR %08x, building S1 1:1 table\n",
 	    name, smr, s2cr);
 	for (int32_t i = (int32_t)(ncb < 64u ? ncb : 64u) - 1; i >= 4; i--) {
 		if ((used & (1ull << (uint32_t)i)) == 0) {
@@ -4055,31 +4057,46 @@ anoc2_smmu_identity(uint32_t sid, uint32_t mask, const char *name)
 		printf("SWEET WLAN: anoc2 smmu no free CB (slot %u cb %u)\n", slot, cb);
 		return false;
 	}
+	pt = (volatile uint64_t *)pool_alloc(0x1000u, &pt_pa);
+	if (pt == NULL) {
+		printf("SWEET WLAN: anoc2 smmu page table alloc failed\n");
+		return false;
+	}
+	for (uint32_t i = 0; i < 8u; i++) {
+		/* 1 GB block: VA = PA, AF, inner shareable, attr index 0 (WB), valid */
+		pt[i] = ((uint64_t)i << 30) | (1ull << 10) | (3ull << 8) | 1ull;
+	}
+	mb();
+	flush_dcache64((addr64_t)pt_pa, 0x1000u, TRUE);
 	gr1 = s + psize;
 	cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
-	printf("SWEET WLAN: anoc2 programming CB%u at off %#llx\n",
-	    cb, (unsigned long long)((uint64_t)npage * psize + (uint64_t)cb * psize));
-	w32(cbp, 0x58u, 0xFFFFFFFFu);
-	w32(cbp, 0x20u, 0u);
-	w32(cbp, 0x24u, 0u);
-	w32(cbp, 0x30u, 0u);
-	w32(cbp, 0x10u, 0u);
-	w32(cbp, 0x38u, 0u);
-	w32(cbp, 0x3Cu, 0u);
-	w32(gr1, 0x800u + 4u * cb, CB_CLONE_CBA2R);
-	w32(gr1, 0x000u + 4u * cb, CB_CLONE_CBAR);
-	w32(cbp, 0x0u, CB_CLONE_SCTLR);
-	w32(s, 0xC00u + 4u * slot, cb);
-	w32(s, 0x800u + 4u * slot, (1u << 31) | (mask << 16) | sid);
-	w32(s, 0x70u, 0u);
-	for (n = 0; n < 100000u && (r32(s, 0x74u) & 1u) != 0; n++) {
+	printf("SWEET WLAN: anoc2 programming CB%u at off %#llx pt_pa %#llx\n",
+	    cb, (unsigned long long)((uint64_t)npage * psize + (uint64_t)cb * psize),
+	    (unsigned long long)pt_pa);
+	w32(gr1, 0x800u + 4u * cb, 1u);                /* CBA2R: VA64 */
+	w32(gr1, 0x000u + 4u * cb, (1u << 16));        /* CBAR: S1 translate, S2 bypass */
+	w32(cbp, 0x10u, 0x1u);                         /* TCR2: 36-bit output */
+	w32(cbp, 0x30u, 25u | (2u << 16) | (1u << 8) | (1u << 10) | (3u << 12));
+	w32(cbp, 0x38u, 0xffu);                        /* MAIR0: Normal WB */
+	w32(cbp, 0x3Cu, 0u);                           /* MAIR1 */
+	w32(cbp, 0x20u, (uint32_t)(pt_pa & 0xFFFFFFFFu));
+	w32(cbp, 0x24u, (uint32_t)(pt_pa >> 32));
+	w32(cbp, 0x58u, 0xFFFFFFFFu);                  /* FSR clear */
+	w32(cbp, 0x618u, 0u);                          /* CB_TLBIALL */
+	w32(cbp, 0x7F0u, 0u);                          /* CB_TLBSYNC */
+	for (n = 0; n < 1000u && (r32(cbp, 0x7F4u) & 1u) != 0; n++) {
 		delay(1);
 	}
+	/* M | TRE | AFE | CFRE | CFIE: translate, report faults, no stalling */
+	w32(cbp, 0x0u, (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6));
+	w32(s, 0xC00u + 4u * slot, cb);
+	w32(s, 0x800u + 4u * slot, (1u << 31) | (mask << 16) | sid);
+	mb();
 	smr = r32(s, 0x800u + 4u * slot);
 	s2cr = r32(s, 0xC00u + 4u * slot);
 	ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) &&
 	     ((s2cr >> 16) & 3u) == 0 && (s2cr & 0x3Fu) == cb;
-	printf("SWEET WLAN: anoc2 %s identity (sid %x mask %x) CB%u SMR%u: SMR %08x S2CR %08x SCTLR %08x -> %s\n",
+	printf("SWEET WLAN: anoc2 %s S1 identity (sid %x mask %x) CB%u SMR%u: SMR %08x S2CR %08x SCTLR %08x -> %s\n",
 	    name, sid, mask, cb, slot, smr, s2cr, r32(cbp, 0x0u), ok ? "OK" : "NOT as written");
 	return ok;
 }
