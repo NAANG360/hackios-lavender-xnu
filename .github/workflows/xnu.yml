@@ -516,14 +516,14 @@ jobs:
             WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetwlan=$SWEETWLAN_STEP sweetwlandelay=6"
           fi
           if [ -n "$SWEETMODEM_STEP" ] && [ "$SWEETMODEM_STEP" != "0" ]; then
-            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetmodem=$SWEETMODEM_STEP sweetmodemdelay=40"
+            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetmodem=$SWEETMODEM_STEP sweetmodemdelay=130"
           fi
           if [ -n "$LAVAUD_STEP" ] && [ "$LAVAUD_STEP" != "0" ]; then
-            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS lavaud=$LAVAUD_STEP lavauddelay=30 lavaudforce=1 lavaudcopy=1"
+            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS lavaud=$LAVAUD_STEP lavauddelay=75 lavaudforce=1 lavaudcopy=1"
           fi
           # Preferred image: visible verbose boot text over the existing Apple
-          # boot mark, with the persistent log ring and detailed CS diagnostics.
-          build_image iosboot.img "sweetlog=1 cs_debug=2 $WIFI_DIAG_ARGS" "-enable_kprintf_spam" 0
+          # boot mark, with the persistent log ring (without cs_debug=2 log spam).
+          build_image iosboot.img "sweetlog=1 $WIFI_DIAG_ARGS" "-enable_kprintf_spam" 0
           # Smaller/less noisy fallback for repeated boots.
           build_image iosboot-quiet.img "" "" 1
 

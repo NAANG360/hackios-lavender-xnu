@@ -286,7 +286,7 @@ struct smp2p_entry {
 #define GLINK_CHAN_NAME     "apr_audio_svc"
 #define GLINK_LCID          1u
 #define GLINK_OUR_INTENTS   8u
-#define GLINK_MAX_INTENTS   8u
+#define GLINK_MAX_INTENTS   128u
 #define GLINK_INTENT_SIZE   0x1000u
 #define GLINK_DATA_MAX      512u
 
@@ -2279,7 +2279,7 @@ glink_rx_one(void)
 		if (avail < len) {
 			return 0;
 		}
-		if (glink_intent_log < 6 || m.p2 != 0) {
+		if (glink_intent_log < 4) {
 			uint8_t raw[16];
 
 			glink_rx_peek(0, raw, sizeof(raw));
@@ -2300,7 +2300,7 @@ glink_rx_one(void)
 				glink_ri_count++;
 			}
 		}
-		if (glink_ri_count != 0) {
+		if (glink_ri_count != 0 && glink_ri_count <= 4) {
 			printf("SWEET AUDIO: glink got %u remote intents\n",
 			    glink_ri_count);
 		}
@@ -2402,6 +2402,16 @@ glink_rx_one(void)
 		glink_rx_msgs++;
 		break;
 	}
+	case GCMD_RX_DONE_W_REUSE:
+		for (uint32_t i = 0; i < glink_ri_count; i++) {
+			if (glink_ri[i].id == m.p2) {
+				glink_ri[i].used = 0;
+				break;
+			}
+		}
+		glink_rx_advance(8);
+		break;
+	case GCMD_RX_DONE:
 	case GCMD_CLOSE_ACK:
 	case GCMD_SIGNALS:
 	case GCMD_READ_NOTIF:

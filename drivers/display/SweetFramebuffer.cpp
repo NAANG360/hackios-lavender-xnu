@@ -1086,16 +1086,6 @@ AppleCLCD::directPresent(const uint8_t *rec)
 	if (s == NULL) {
 		return false;
 	}
-	/*
-	 * 0732: Never blit frozen fSurface (Surface 1 / 0x9d400000 boot carve-out)
-	 * in directPresent() when MDP5 double-buffering is active. Returning true
-	 * keeps the current front buffer on screen without flashing the boot console
-	 * or wasting a 10 MB full-screen copy on alternating Surface 1 swaps.
-	 */
-	if (s == fSurface && fFlip[0] != NULL) {
-		s->release();
-		return true;
-	}
 	bool ok = false;
 	if (s->scanoutPhys != 0 && s->bytesPerElement == 4 &&
 	    s->width >= fWidth && s->height >= fHeight) {
