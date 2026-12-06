@@ -1,0 +1,125 @@
+From: port_ios lavender
+Subject: [PATCH 0740] lavender: keep display always-on (sweetfb_stayon=1 default) and fix ANOC2 SMMU S1-bypass on CB0
+
+1. Display never-sleep (SweetFramebuffer.cpp, xnu.yml):
+   - Default sweetfb_stayon=1 on ARM64_BOARD_CONFIG_LAVENDER (overridable
+     with sweetfb_stayon=0) and add sweetfb_stayon=1 to COMMON boot-args
+     so iOS auto-lock never blanks the screen right after the Apple logo fade.
+2. Wi-Fi ANOC2 SMMU hang (lavender_wlan.c):
+   - Per resources/lavender_dtb.bin (/soc/qcom,icnss@18800000), WCN3990 uses
+     qcom,smmu-s1-bypass on arm,smmu-anoc2@16c0000.
+   - Switch from CB20 (which wedged the WLAN thread at 171.164 s in 0739) to
+     CB0 (lowest unused HLOS bank) in S1-bypass mode (CBAR=1<<16, SCTLR
+     M=0) with zero page-table or TLBIALL/TLBSYNC writes so ce_start() runs.
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1519,14 +1519,24 @@
+ 		if (args->scalarInputCount >= 1) {
+ 			bool off = args->scalarInput[0] == 0;
+ 			/*
+-			 * topaz: sweetfb_stayon=1 ignores display-off requests (auto-lock)
+-			 * while there are no buttons or touch to wake the panel again.
++			 * 0740: On lavender, default to stayon=1 (never sleep display)
++			 * unless sweetfb_stayon=0 is explicitly set, so auto-lock never
++			 * blanks the panel right after the Apple logo fade.
+ 			 */
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++			int stayon = 1;
++			(void)PE_parse_boot_argn("sweetfb_stayon", &stayon, sizeof(stayon));
++			if (off && stayon) {
++				IOLog("SWEET FB: display off ignored (sweetfb_stayon)\n");
++				break;
++			}
++#else
+ 			int stayon = 0;
+ 			if (off && PE_parse_boot_argn("sweetfb_stayon", &stayon, sizeof(stayon)) && stayon) {
+ 				IOLog("SWEET FB: display off ignored (sweetfb_stayon)\n");
+ 				break;
+ 			}
++#endif
+ 			IOLockLock(fFB->fLock);
+ 			bool changed = off != fFB->fPowerOff;
+ 			if (changed) {
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -4066,11 +4066,18 @@
+ 		    name, slot, smr, s2cr);
+ 		return true;
+ 	}
+-	printf("SWEET WLAN: anoc2 %s bypass readback SMR %08x S2CR %08x, building S1 1:1 table\n",
++	/*
++	 * 0740: Per lavender_dtb.bin (/soc/qcom,icnss@18800000), WCN3990 uses
++	 * qcom,smmu-s1-bypass on arm,smmu-anoc2@16c0000 (S1 CB with SCTLR.M=0).
++	 * CB20 (0739) and CB4 (0731) hung the bus; use CB0 (lowest unused HLOS
++	 * bank, irq[2] in DTB) in S1-bypass mode with zero page tables / TLBSYNC.
++	 */
++	(void)pt; (void)pt_pa; (void)n;
++	printf("SWEET WLAN: anoc2 %s bypass readback SMR %08x S2CR %08x, trying S1-bypass on CB0\n",
+ 	    name, smr, s2cr);
+-	for (int32_t i = (int32_t)(ncb < 64u ? ncb : 64u) - 1; i >= 4; i--) {
+-		if ((used & (1ull << (uint32_t)i)) == 0) {
+-			cb = (uint32_t)i;
++	for (uint32_t i = 0; i < ncb && i < 64u; i++) {
++		if ((used & (1ull << i)) == 0) {
++			cb = i;
+ 			break;
+ 		}
+ 	}
+@@ -4078,38 +4085,17 @@
+ 		printf("SWEET WLAN: anoc2 smmu no free CB (slot %u cb %u)\n", slot, cb);
+ 		return false;
+ 	}
+-	pt = (volatile uint64_t *)pool_alloc(0x1000u, &pt_pa);
+-	if (pt == NULL) {
+-		printf("SWEET WLAN: anoc2 smmu page table alloc failed\n");
+-		return false;
+-	}
+-	for (uint32_t i = 0; i < 8u; i++) {
+-		/* 1 GB block: VA = PA, AF, inner shareable, attr index 0 (WB), valid */
+-		pt[i] = ((uint64_t)i << 30) | (1ull << 10) | (3ull << 8) | 1ull;
+-	}
+-	mb();
+-	flush_dcache64((addr64_t)pt_pa, 0x1000u, TRUE);
+ 	gr1 = s + psize;
+ 	cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
+-	printf("SWEET WLAN: anoc2 programming CB%u at off %#llx pt_pa %#llx\n",
+-	    cb, (unsigned long long)((uint64_t)npage * psize + (uint64_t)cb * psize),
+-	    (unsigned long long)pt_pa);
+-	w32(gr1, 0x800u + 4u * cb, 1u);                /* CBA2R: VA64 */
++	printf("SWEET WLAN: anoc2 S1-bypass CB%u off %#llx: writing CBAR\n",
++	    cb, (unsigned long long)((uint64_t)npage * psize + (uint64_t)cb * psize));
+ 	w32(gr1, 0x000u + 4u * cb, (1u << 16));        /* CBAR: S1 translate, S2 bypass */
+-	w32(cbp, 0x10u, 0x1u);                         /* TCR2: 36-bit output */
+-	w32(cbp, 0x30u, 25u | (2u << 16) | (1u << 8) | (1u << 10) | (3u << 12));
+-	w32(cbp, 0x38u, 0xffu);                        /* MAIR0: Normal WB */
+-	w32(cbp, 0x3Cu, 0u);                           /* MAIR1 */
+-	w32(cbp, 0x20u, (uint32_t)(pt_pa & 0xFFFFFFFFu));
+-	w32(cbp, 0x24u, (uint32_t)(pt_pa >> 32));
++	mb();
++	printf("SWEET WLAN: anoc2 CB%u CBAR=%08x, writing SCTLR (M=0 bypass)\n",
++	    cb, r32(gr1, 0x000u + 4u * cb));
+ 	w32(cbp, 0x58u, 0xFFFFFFFFu);                  /* FSR clear */
+-	w32(cbp, 0x618u, 0u);                          /* CB_TLBIALL */
+-	w32(cbp, 0x7F0u, 0u);                          /* CB_TLBSYNC */
+-	for (n = 0; n < 1000u && (r32(cbp, 0x7F4u) & 1u) != 0; n++) {
+-		delay(1);
+-	}
+-	/* M | TRE | AFE | CFRE | CFIE: translate, report faults, no stalling */
+-	w32(cbp, 0x0u, (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6));
++	w32(cbp, 0x0u, (1u << 5) | (1u << 6));         /* CFRE | CFIE, M=0 (S1 bypass) */
++	mb();
+ 	w32(s, 0xC00u + 4u * slot, cb);
+ 	w32(s, 0x800u + 4u * slot, (1u << 31) | (mask << 16) | sid);
+ 	mb();
+@@ -4117,7 +4103,7 @@
+ 	s2cr = r32(s, 0xC00u + 4u * slot);
+ 	ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) &&
+ 	     ((s2cr >> 16) & 3u) == 0 && (s2cr & 0x3Fu) == cb;
+-	printf("SWEET WLAN: anoc2 %s S1 identity (sid %x mask %x) CB%u SMR%u: SMR %08x S2CR %08x SCTLR %08x -> %s\n",
++	printf("SWEET WLAN: anoc2 %s S1-bypass (sid %x mask %x) CB%u SMR%u: SMR %08x S2CR %08x SCTLR %08x -> %s\n",
+ 	    name, sid, mask, cb, slot, smr, s2cr, r32(cbp, 0x0u), ok ? "OK" : "NOT as written");
+ 	return ok;
+ }

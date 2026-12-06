@@ -1519,14 +1519,24 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		if (args->scalarInputCount >= 1) {
 			bool off = args->scalarInput[0] == 0;
 			/*
-			 * topaz: sweetfb_stayon=1 ignores display-off requests (auto-lock)
-			 * while there are no buttons or touch to wake the panel again.
+			 * 0740: On lavender, default to stayon=1 (never sleep display)
+			 * unless sweetfb_stayon=0 is explicitly set, so auto-lock never
+			 * blanks the panel right after the Apple logo fade.
 			 */
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+			int stayon = 1;
+			(void)PE_parse_boot_argn("sweetfb_stayon", &stayon, sizeof(stayon));
+			if (off && stayon) {
+				IOLog("SWEET FB: display off ignored (sweetfb_stayon)\n");
+				break;
+			}
+#else
 			int stayon = 0;
 			if (off && PE_parse_boot_argn("sweetfb_stayon", &stayon, sizeof(stayon)) && stayon) {
 				IOLog("SWEET FB: display off ignored (sweetfb_stayon)\n");
 				break;
 			}
+#endif
 			IOLockLock(fFB->fLock);
 			bool changed = off != fFB->fPowerOff;
 			if (changed) {
