@@ -1040,8 +1040,9 @@ python3 - <<'PY'
 wf = open('.github/workflows/xnu.yml').read()
 normal = wf.split('if [ -f images/shim-boot.img ]; then', 1)[1].split('\n          fi', 1)[0]
 log = wf.split('if [ -f images/shim-boot-log.img ]; then', 1)[1].split('\n          fi', 1)[0]
-assert 'disable_kprintf_output=1' in normal, 'normal image is not muted'
-assert 'disable_kprintf_output=1' not in log, 'log image must not be muted'
+assert '--require disable_kprintf_output=1' in normal, 'normal image is not muted'
+assert '--require disable_kprintf_output=1' not in log, 'log image must not be muted'
+assert '--reject disable_kprintf_output=1' in log, 'log image must reject mute flag'
 print('ok   the normal image mutes the panel, the log image still prints')
 PY
 # The command line is assembled by shell assignments in the workflow. An
