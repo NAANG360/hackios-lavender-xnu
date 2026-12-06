@@ -3,11 +3,14 @@ Subject: [PATCH 0741] lavender: 1:1 Linux ports for WLED4 brightness, ANOC2 SMMU
 
 1. Display Brightness (SweetFramebuffer.cpp, sweet_spmi.c):
    - 1:1 port of Linux drivers/video/backlight/qcom-spmi-wled.c for PM660L WLED4
-     (SID 3, ctrl 0xd800, sink 0xd900, strings 0 & 1, 16..4095, sync 0x00->0x0f).
-   - Publish AppleARMBacklight on lavender by default (disable with sweetbl=0).
+     (SID 3, ctrl 0xd800, sink 0xd900, strings 0 & 1, 16..4095, sync 0x0f->0x00).
+   - Publish AppleARMBacklight on lavender by default (disable with sweetbl=0),
+     and toggle WLED4 on sleep/wake when sweetfb_stayon=0.
 2. SPMI Locking (sweet_keys.c, sweet_spmi.c):
    - Serialize lavender key polling through sweet_spmi_lavender_read() (lsp_lock)
      so audio/WLED4 SPMI writes never collide with keys or inject phantom buttons.
+   - Define KEYS_PON_SID/KEYS_GPIO_SID and prefer APPS-owned (EE 0) APIDs in
+     lsp_find_apid().
 3. UI FPS & Zero-Stall Surface Path (SweetSurface.cpp, SweetFramebuffer.cpp):
    - Replace waitCtlFlush() 16 ms CPU busy-spin with 4x50 us spin + IOSleep(1)
      so backboardd and SpringBoard are not starved waiting on vsync.
@@ -20,10 +23,10 @@ Subject: [PATCH 0741] lavender: 1:1 Linux ports for WLED4 brightness, ANOC2 SMMU
    - 1:1 Linux arm-smmu.c arm_smmu_write_context_bank() S1-bypass register values
      (CBA2R=1, CBAR=0x0001f300, SCTLR=0x00c01066 M=0, S2CR=(3<<8)|cb).
 5. Modem Hang & Boot Speed (lavender_modem.c, lavender_audio.c, shim/build.sh, xnu.yml):
-   - Page-align io_zero_pa() windows with VM_WIMG_WCOMB to fix the MODEM.B17
-     hang at 0x8dd93611; cut 2000 ms announce sleeps to 50 ms; tighten stagger
-     delays (4s/12s/22s); drop dead disable_kprintf_output=0 and UART
-     -enable_kprintf_spam stalls so CMDLINE fits under 607 bytes cleanly.
+   - Page-align io_zero_pa() and fat_read_blob() windows with VM_WIMG_WCOMB to
+     fix the MODEM.B17 hang at 0x8dd93611; cut 2000 ms announce sleeps to 50 ms;
+     tighten stagger delays (4s/12s/22s); drop dead disable_kprintf_output=0 and
+     UART -enable_kprintf_spam stalls so CMDLINE fits under 607 bytes cleanly.
 6. Audio 1:1 Linux Codec & AFE Port (lavender_audio.c):
    - Switch playback to INT0_MI2S_RX (0x102e, clk 0x10f) and fix mic clk to 0x112.
    - Enable INT_MCLK_0 (0x305) & INTERNAL_DIGITAL_CODEC_CORE (0x303) @ 9.6 MHz.
@@ -34,10 +37,31 @@ Subject: [PATCH 0741] lavender: 1:1 Linux ports for WLED4 brightness, ANOC2 SMMU
 diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
 --- a/bsd/dev/sweet_spmi.c
 +++ b/bsd/dev/sweet_spmi.c
-@@ -278,8 +278,14 @@
+@@ -158,14 +158,18 @@
+ static uint16_t
+ lsp_find_apid(uint16_t ppid)
+ {
++	uint16_t found = LSP_NO_APID;
+ 	for (uint32_t i = 0; i < LSP_MAX_APIDS; i++) {
+ 		uint32_t map = sp_rd(lsp_core, LSP_APID_MAP + 4u * i);
+
+ 		if (map && ((map >> 8) & 0xfffu) == ppid) {
+-			return (uint16_t)i;
++			found = (uint16_t)i;
++			if ((sp_rd(lsp_cfg, 0x700u + 4u * i) & 7u) == 0u) {
++				return found;
++			}
+ 		}
+ 	}
+-	return LSP_NO_APID;
++	return found;
+ }
+
+ static vm_offset_t
+@@ -278,8 +283,14 @@
  	vm_offset_t chan;
  	uint32_t cmd, status;
- 
+
 +	/*
 +	 * 0741: Allow guarded writes on PM660L SID 3 to:
 +	 *   - Analog codec (0xf000..0xf1ff)
@@ -54,16 +78,25 @@ diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
 --- a/bsd/dev/sweet_keys.c
 +++ b/bsd/dev/sweet_keys.c
 @@ -37,6 +37,9 @@
- 
+
  extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
  extern void sweet_hid_key(int key, int down);
 +#if defined(ARM64_BOARD_CONFIG_LAVENDER)
 +extern int sweet_spmi_lavender_read(unsigned sid, unsigned addr, uint8_t *out);
 +#endif
  void sweet_keys_init(void);
- 
+
  #if defined(ARM64_BOARD_CONFIG_LAVENDER)
-@@ -163,8 +166,18 @@
+@@ -52,6 +55,8 @@
+ #define KEYS_ARB_END     0x50000000u     /* v5 and later: not this layout */
+ #define KEYS_PON_PPID    0x008u          /* SID 0, peripheral 0x08 */
+ #define KEYS_GPIO_PPID   0x2c6u          /* SID 2, peripheral 0xc6 */
++#define KEYS_PON_SID     (KEYS_PON_PPID >> 8)
++#define KEYS_GPIO_SID    (KEYS_GPIO_PPID >> 8)
+ #define KEYS_NAME        "PM660L GPIO7"
+ #else
+ /* topaz (SM6225, sm6125.dtsi spmi_bus; PM6125 USID 0): PON 0x800, Vol+ = GPIO5 */
+@@ -163,8 +168,18 @@
  	(void)result;
  	for (;;) {
  		uint8_t pon = 0, gpio = 0;
@@ -85,15 +118,41 @@ diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
 diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -844,6 +844,7 @@
+@@ -101,7 +101,9 @@ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ #define SWEET_SCANOUT_SLOTS     2
+ static uint32_t sweet_scanout_used;             /* bit per slot, sweet_surface_lock */
+ static uint32_t sweet_scanout_w[2], sweet_scanout_h[2];
++#if !defined(ARM64_BOARD_CONFIG_LAVENDER)
+ static int      sweet_scanout_enabled = -1;
++#endif
+ 
+ void
+ sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
+@@ -112,6 +114,7 @@ sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
+ 	sweet_scanout_h[1] = h2;
+ }
+ 
++#if !defined(ARM64_BOARD_CONFIG_LAVENDER)
+ static bool
+ sweet_scanout_eligible(const SweetSurface *s)
+ {
+@@ -147,6 +150,7 @@ sweet_scanout_alloc_slot(void)
+ 	IOLockUnlock(sweet_surface_lock);
+ 	return slot;
+ }
++#endif /* !ARM64_BOARD_CONFIG_LAVENDER */
+ 
+ static void
+ sweet_scanout_free_slot(int slot)
+@@ -841,6 +845,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			    client_address->unsigned64BitValue(), used, s->width, s->height, s->pixelFormat, ret);
+ 		}
+ 	}
++#if !defined(ARM64_BOARD_CONFIG_LAVENDER)
  	char creator_name[32];
  	proc_selfname(creator_name, sizeof(creator_name));
  	bool is_backboardd = (strcmp(creator_name, "backboardd") == 0);
-+#if !defined(ARM64_BOARD_CONFIG_LAVENDER)
- 	if (ret == kIOReturnSuccess && s->memory == NULL && is_backboardd && sweet_scanout_eligible(s)) {
- 		int slot = sweet_scanout_alloc_slot();
- 		if (slot >= 0) {
-@@ -880,6 +881,7 @@
+@@ -880,6 +885,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
  			}
  		}
  	}
@@ -104,7 +163,7 @@ diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.c
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -76,6 +76,8 @@
+@@ -76,6 +76,8 @@ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk
  #if defined(ARM64_BOARD_CONFIG_LAVENDER)
  extern "C" void lavender_gpu_flush_phys(uint64_t pa, uint64_t len);
  extern "C" void lavender_gpu_wait_idle(void);
@@ -113,7 +172,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  #endif
  extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
  
-@@ -394,6 +396,30 @@
+@@ -394,6 +396,32 @@ AppleCLCD::start(IOService *provider)
  		}
  		OSSafeReleaseNULL(bl);
  	}
@@ -122,29 +181,31 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +	 * 0741: Publish AppleARMBacklight for PM660L WLED4 hardware brightness control
 +	 * (enabled by default; pass sweetbl=0 to disable).
 +	 */
-+	fBlLock = IOLockAlloc();
-+	fBlLevel = 2048;                        /* WLED_DEFAULT_BRIGHTNESS */
-+	fBlSent = ~0u;
-+	fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
-+	setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
 +	uint32_t blOn = 1;
 +	(void)PE_parse_boot_argn("sweetbl", &blOn, sizeof(blOn));
-+	AppleARMBacklight *bl = blOn ? OSTypeAlloc(AppleARMBacklight) : NULL;
-+	if (bl != NULL && bl->init()) {
-+		bl->fFB = this;
-+		bl->setProperty("backlight-control", true);
-+		bl->setProperty("brightness-nits", (unsigned long long)200, 32);
-+		bl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
-+		if (bl->attach(this)) {
-+			bl->registerService();
-+			IOLog("SWEET FB: AppleARMBacklight published (lavender PM660L WLED4)\n");
++	if (blOn) {
++		fBlLock = IOLockAlloc();
++		fBlLevel = 2048;                /* WLED_DEFAULT_BRIGHTNESS */
++		fBlSent = ~0u;
++		fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
++		setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
++		AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
++		if (bl != NULL && bl->init()) {
++			bl->fFB = this;
++			bl->setProperty("backlight-control", true);
++			bl->setProperty("brightness-nits", (unsigned long long)200, 32);
++			bl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
++			if (bl->attach(this)) {
++				bl->registerService();
++				IOLog("SWEET FB: AppleARMBacklight published (lavender PM660L WLED4)\n");
++			}
 +		}
++		OSSafeReleaseNULL(bl);
 +	}
-+	OSSafeReleaseNULL(bl);
  #endif
  	uint32_t accelOn = 1;
  	(void)PE_parse_boot_argn("sweetaccel", &accelOn, sizeof(accelOn));
-@@ -877,9 +903,82 @@
+@@ -877,9 +905,82 @@ AppleCLCD::setPanelOn(bool on)
  	IOLog("SWEET FB: panel display %s: %s\n", on ? "on" : "off", done ? "done" : "NO DONE");
  }
  
@@ -200,9 +261,9 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +			}
 +		}
 +	}
-+	/* wled_sync_toggle(): write CLEAR (0x00) then MASK (0x0f) to latch */
-+	if (sweet_spmi_lavender_write(LAV_WLED_SID, LAV_WLED_SINK_SYNC, LAV_WLED_SINK_SYNC_CLEAR) != 0 ||
-+	    sweet_spmi_lavender_write(LAV_WLED_SID, LAV_WLED_SINK_SYNC, LAV_WLED_SINK_SYNC_MASK) != 0) {
++	/* wled4_sync_toggle(): write MASK (0x0f) then CLEAR (0x00) to latch */
++	if (sweet_spmi_lavender_write(LAV_WLED_SID, LAV_WLED_SINK_SYNC, LAV_WLED_SINK_SYNC_MASK) != 0 ||
++	    sweet_spmi_lavender_write(LAV_WLED_SID, LAV_WLED_SINK_SYNC, LAV_WLED_SINK_SYNC_CLEAR) != 0) {
 +		return false;
 +	}
 +	return true;
@@ -227,7 +288,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	uint8_t cmd[3] = { 0x51, (uint8_t)(level >> 8), (uint8_t)level };   /* MSB first */
  	IOLockLock(fBlLock);
  	bool done = dsiDcsLong(cmd, sizeof(cmd));
-@@ -888,6 +987,7 @@
+@@ -888,6 +989,7 @@ AppleCLCD::setPanelLevel(uint32_t level)
  	if (logs++ < 8 || !done) {
  		IOLog("SWEET FB: panel level %#x: %s\n", level, done ? "done" : "NO DONE");
  	}
@@ -235,12 +296,12 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  }
  
  /*
-@@ -901,6 +1001,21 @@
+@@ -901,6 +1003,21 @@ AppleCLCD::setProperties(OSObject *properties)
  	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
  	sweet_bl_log("iomfb", d);
  	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("IOMFBBrightnessLevel")) : NULL;
 +#if defined(ARM64_BOARD_CONFIG_LAVENDER)
-+	if (n == NULL) {
++	if (n == NULL || fBlLock == NULL) {
 +		return kIOReturnUnsupported;
 +	}
 +	uint64_t v = n->unsigned64BitValue();
@@ -257,7 +318,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	if (n == NULL || fDsi == NULL) {
  		return kIOReturnUnsupported;
  	}
-@@ -914,6 +1029,7 @@
+@@ -914,6 +1031,7 @@ AppleCLCD::setProperties(OSObject *properties)
  	if (level < 1) {
  		level = 1;
  	}
@@ -265,7 +326,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	IOLockLock(fLock);
  	fBlLevel = (uint32_t)level;
  	IOLockUnlock(fLock);
-@@ -1030,11 +1146,22 @@
+@@ -1030,11 +1148,22 @@ AppleCLCD::waitCtlFlush(void)
  		return;
  	}
  	uint32_t mask = fFlushMask ? fFlushMask : 0x20001u;
@@ -276,21 +337,21 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +	 * are not starved by a 16 ms CPU spinloop on every frame.
 +	 */
 +	for (uint32_t i = 0; i < 4; i++) {
++		if ((fCtl0[0x18 / 4] & mask) == 0) {
++			return;
++		}
++		delay(50);
++	}
++	for (uint32_t i = 0; i < 20; i++) {
  		if ((fCtl0[0x18 / 4] & mask) == 0) {
  			return;
  		}
 -		delay(100);
-+		delay(50);
-+	}
-+	for (uint32_t i = 0; i < 20; i++) {
-+		if ((fCtl0[0x18 / 4] & mask) == 0) {
-+			return;
-+		}
 +		IOSleep(1);
  	}
  }
  
-@@ -1099,7 +1226,8 @@
+@@ -1099,7 +1228,8 @@ AppleCLCD::directPresent(const uint8_t *rec)
  		return true;
  	}
  	bool ok = false;
@@ -300,7 +361,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	    s->width >= fWidth && s->height >= fHeight) {
  		/* full-screen surface: panel window at the logical offset */
  		uint32_t ox = (s->width - fWidth) / 2, oy = (s->height - fHeight) / 2;
-@@ -1107,31 +1235,44 @@
+@@ -1107,31 +1237,44 @@ AppleCLCD::directPresent(const uint8_t *rec)
  			ox = (uint32_t)fOffX;
  			oy = (uint32_t)fOffY;
  		}
@@ -361,10 +422,24 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  					scanFrom(pa, s->bytesPerRow);
  				}
  				ok = true;
+@@ -1555,6 +1698,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 					fFB->setPanelLevel(level);
+ 				}
+ 			}
++#if defined(ARM64_BOARD_CONFIG_LAVENDER)
++			else if (changed && fFB->fBlLock != NULL) {
++				uint32_t target = off ? 0u : level;
++				fFB->fBlSent = target;
++				fFB->setPanelLevel(target);
++			}
++#endif
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
+ 		}
+ 		break;
 diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
 --- a/bsd/dev/lavender_wlan.c
 +++ b/bsd/dev/lavender_wlan.c
-@@ -3321,7 +3321,9 @@
+@@ -3321,7 +3321,9 @@ wlan_glink_start(struct smem_part_hdr *part)
  #define RPM_CHAN          "rpm_requests"
  #define RPM_RSC_LDOA      0x616f646cu   /* "ldoa" */
  #define RPM_RSC_CLK_BUF_A 0x616b6c63u   /* "clka" */
@@ -374,7 +449,7 @@ diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
  #define GICD_PA           0x17a00000u
  #define GICD_SIZE         0x10000u
  #define GICD_ICENABLER6   0x198u        /* disable SPI 168 from trapping sleh_irq */
-@@ -3853,6 +3855,23 @@
+@@ -3853,6 +3855,23 @@ wlan_rails_on(void)
  		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4, RPM_SET_SLEEP,
  		    kc, vc, 2);
  		rpm_wait_rx(gicd, 250, NULL, want);
@@ -398,7 +473,7 @@ diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
  	}
  	printf("SWEET RPM: votes done acks=%u tx %x/%x rx %x/%x\n", rpm_ack_cnt,
  	    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4),
-@@ -4087,16 +4106,25 @@
+@@ -4087,16 +4106,25 @@ anoc2_smmu_identity(uint32_t sid, uint32_t mask, const char *name)
  	}
  	gr1 = s + psize;
  	cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
@@ -432,7 +507,7 @@ diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
 diff --git a/bsd/dev/lavender_modem.c b/bsd/dev/lavender_modem.c
 --- a/bsd/dev/lavender_modem.c
 +++ b/bsd/dev/lavender_modem.c
-@@ -283,19 +283,24 @@
+@@ -283,19 +283,24 @@ io_zero_pa(uint32_t pa, uint32_t n)
  	uint32_t off = 0;
  
  	while (off < n) {
@@ -444,15 +519,14 @@ diff --git a/bsd/dev/lavender_modem.c b/bsd/dev/lavender_modem.c
 +		uint32_t cur = pa + off;
  		uint32_t chunk = MIN(n - off, IO_CHUNK);
 -		vm_offset_t va;
--
--		printf("SWEET MODEM: zero window %08x+%x\n", pa + off, chunk);
--		va = ml_io_map_unmappable(pa + off, chunk, VM_WIMG_IO);
--		if (va == 0) {
 +		uint32_t page_off = cur & 0x3fffu;
 +		uint32_t map_pa = cur - page_off;
 +		uint32_t map_len = (page_off + chunk + 0x3fffu) & ~0x3fffu;
 +		vm_offset_t map_va;
-+
+ 
+-		printf("SWEET MODEM: zero window %08x+%x\n", pa + off, chunk);
+-		va = ml_io_map_unmappable(pa + off, chunk, VM_WIMG_IO);
+-		if (va == 0) {
 +		map_va = ml_io_map_unmappable(map_pa, map_len, VM_WIMG_WCOMB);
 +		if (map_va == 0) {
  			return ENOMEM;
@@ -467,7 +541,7 @@ diff --git a/bsd/dev/lavender_modem.c b/bsd/dev/lavender_modem.c
  		off += chunk;
  	}
  	return 0;
-@@ -316,7 +321,7 @@
+@@ -316,7 +321,7 @@ static void
  modem_announce(const char *what)
  {
  	printf("SWEET MODEM: about to %s\n", what);
@@ -476,10 +550,66 @@ diff --git a/bsd/dev/lavender_modem.c b/bsd/dev/lavender_modem.c
  }
  
  /*
+@@ -1166,8 +1171,8 @@ lavender_modem_rmtfs_copy(uint32_t off, void *buf, uint32_t len,
+ static int
+ fat_read_blob(const char *name, uint32_t pa, uint32_t want)
+ {
+-	uint32_t cluster, size, off = 0, win = 0, used = 0;
+-	vm_offset_t va = 0;
++	uint32_t cluster, size, off = 0, win = 0, used = 0, map_len = 0;
++	vm_offset_t va = 0, map_va = 0;
+ 	int err;
+ 
+ 	printf("SWEET MODEM: %s lookup\n", name);
+@@ -1185,19 +1190,26 @@ fat_read_blob(const char *name, uint32_t pa, uint32_t want)
+ 		uint32_t n;
+ 
+ 		if (va == 0 || used == win) {
+-			if (va != 0) {
+-				ml_io_unmap(trunc_page(va),
+-				    round_page(va - trunc_page(va) + win));
++			if (map_va != 0) {
++				ml_io_unmap(map_va, map_len);
++				map_va = 0;
++				va = 0;
+ 			}
+ 			win = MIN(size - off, IO_CHUNK);
++			uint32_t cur = pa + off;
++			uint32_t page_off = cur & 0x3fffu;
++			uint32_t map_pa = cur - page_off;
++			map_len = (page_off + win + 0x3fffu) & ~0x3fffu;
+ 			printf("SWEET MODEM: %s window %08x+%x\n", name,
+-			    pa + off, win);
+-			va = ml_io_map_unmappable(pa + off, win, VM_WIMG_IO);
+-			if (va == 0) {
++			    cur, win);
++			map_va = ml_io_map_unmappable(map_pa, map_len,
++			    VM_WIMG_WCOMB);
++			if (map_va == 0) {
+ 				printf("SWEET MODEM: %s map failed at %u\n",
+ 				    name, off);
+ 				return ENOMEM;
+ 			}
++			va = map_va + page_off;
+ 			printf("SWEET MODEM: %s mapped va %08x\n", name,
+ 			    (uint32_t)va);
+ 			used = 0;
+@@ -1226,9 +1238,8 @@ fat_read_blob(const char *name, uint32_t pa, uint32_t want)
+ 			}
+ 		}
+ 	}
+-	if (va != 0) {
+-		ml_io_unmap(trunc_page(va),
+-		    round_page(va - trunc_page(va) + win));
++	if (map_va != 0) {
++		ml_io_unmap(map_va, map_len);
+ 	}
+ 	return err;
+ }
 diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
 --- a/bsd/dev/lavender_audio.c
 +++ b/bsd/dev/lavender_audio.c
-@@ -322,11 +322,18 @@
+@@ -322,11 +322,18 @@ struct smp2p_entry {
  #define AFE_PARAM_ID_I2S_CONFIG        0x0001020Du
  #define AFE_MODULE_CLOCK_SET           0x0001028Fu
  #define AFE_PARAM_ID_CLOCK_SET         0x00010290u
@@ -502,7 +632,7 @@ diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
  
  /* ADM, F6: playback (speaker) and capture (mic) device paths. */
  #define APR_SVC_ASM                    7u
-@@ -499,7 +506,7 @@
+@@ -499,7 +506,7 @@ static void
  audio_announce(const char *what)
  {
  	printf("SWEET AUDIO: about to %s\n", what);
@@ -511,7 +641,7 @@ diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
  }
  
  static void
-@@ -2550,13 +2557,36 @@
+@@ -2550,13 +2557,36 @@ audio_afe_port(void)
  	} __attribute__((packed)) pkt;
  	struct {
  		uint16_t port_id, reserved;
@@ -550,7 +680,7 @@ diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
  
  	/* The MI2S bit clock: 48 kHz * 16 bits * 2 channels = 1.536 MHz. */
  	memset(&clk_pkt, 0, sizeof(clk_pkt));
-@@ -2565,22 +2595,22 @@
+@@ -2565,22 +2595,22 @@ audio_afe_port(void)
  	clk_pkt.param = AFE_PARAM_ID_CLOCK_SET;
  	clk_pkt.size = sizeof(clk_pkt.clk);
  	clk_pkt.clk.version = 1;
@@ -577,7 +707,25 @@ diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
  	pkt.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
  	pkt.param = AFE_PARAM_ID_I2S_CONFIG;
  	pkt.size = sizeof(pkt.cfg);
-@@ -2638,10 +2668,10 @@
+@@ -2602,7 +2632,7 @@ audio_afe_port(void)
+ 		}
+ 		audio_wait(10);
+ 	}
+-	printf("SWEET AUDIO: AFE 0x1036 I2S config sent (16-bit 48k SD0)\n");
++	printf("SWEET AUDIO: AFE 0x102e I2S config sent (16-bit 48k SD0)\n");
+ 
+ 	if (!glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_DEVICE_START,
+ 	    &start, sizeof(start), 4)) {
+@@ -2614,7 +2644,7 @@ audio_afe_port(void)
+ 		}
+ 		audio_wait(10);
+ 	}
+-	printf("SWEET AUDIO: AFE 0x1036 start sent (tx %u rx %u)\n",
++	printf("SWEET AUDIO: AFE 0x102e start sent (tx %u rx %u)\n",
+ 	    glink_tx_msgs, glink_rx_msgs);
+ }
+ 
+@@ -2638,10 +2668,10 @@ audio_adm_open(void)
  	if (audio_step < 11) {
  		return;
  	}
@@ -590,7 +738,16 @@ diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
  	open.endpoint2 = 0xffff;
  	open.topology = ADM_TOPOLOGY_NONE;
  	open.channels = 2;
-@@ -2738,30 +2768,84 @@
+@@ -2659,7 +2689,7 @@ audio_adm_open(void)
+ 		}
+ 		audio_wait(10);
+ 	}
+-	printf("SWEET AUDIO: ADM open for 0x1036 sent (tx %u rx %u)\n",
++	printf("SWEET AUDIO: ADM open for 0x102e sent (tx %u rx %u)\n",
+ 	    glink_tx_msgs, glink_rx_msgs);
+ }
+ 
+@@ -2738,31 +2768,88 @@ audio_asm_route(void)
   * 0732: Power on PM660L analog speaker (DAC + boost) and microphone bias
   * (MICBIAS1/2) over SPMI SID 3 (0xf000..0xf1ff).
   */
@@ -601,10 +758,13 @@ diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
 +static void
 +audio_lpass_dig_codec_init(void)
 +{
-+	vm_offset_t cdc = ml_io_map(LPASS_CODEC_PA, 0x400u);
++	vm_offset_t cdc = codec ? codec : ml_io_map(LPASS_CODEC_PA, LPASS_CODEC_SIZE);
 +	if (cdc == 0) {
 +		printf("SWEET AUDIO: LPASS digital codec map failed\n");
 +		return;
++	}
++	if (codec == 0) {
++		codec = cdc;
 +	}
 +	/* Startup: enable MCLK, PDM clock (FB), 9.6 MHz MCLK select, CDC_CONN */
 +	*(volatile uint32_t *)(cdc + 0x024u) = 0x01u; /* LPASS_CDC_CLK_MCLK_CTL: MCLK_EN */
@@ -683,12 +843,13 @@ diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
 +		{ 0x0144, 0x80, 0x80, "MICB_2_EN" },
  	};
  	unsigned ok = 0;
-+
-+	audio_lpass_dig_codec_init();
  
++	audio_lpass_dig_codec_init();
++
  	for (uint32_t i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
  		uint8_t before = 0, after = 0;
-@@ -2770,9 +2854,9 @@
+ 		int rerr = -1, werr = -1;
+@@ -2770,9 +2857,9 @@ audio_pm660l_enable_spk_mic(void)
  			rerr = sweet_spmi_lavender_read(3, 0xf000u + seq[i].reg, &before);
  			if (rerr != 0) audio_wait(5);
  		}

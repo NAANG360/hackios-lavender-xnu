@@ -401,25 +401,27 @@ AppleCLCD::start(IOService *provider)
 	 * 0741: Publish AppleARMBacklight for PM660L WLED4 hardware brightness control
 	 * (enabled by default; pass sweetbl=0 to disable).
 	 */
-	fBlLock = IOLockAlloc();
-	fBlLevel = 2048;                        /* WLED_DEFAULT_BRIGHTNESS */
-	fBlSent = ~0u;
-	fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
-	setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
 	uint32_t blOn = 1;
 	(void)PE_parse_boot_argn("sweetbl", &blOn, sizeof(blOn));
-	AppleARMBacklight *bl = blOn ? OSTypeAlloc(AppleARMBacklight) : NULL;
-	if (bl != NULL && bl->init()) {
-		bl->fFB = this;
-		bl->setProperty("backlight-control", true);
-		bl->setProperty("brightness-nits", (unsigned long long)200, 32);
-		bl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
-		if (bl->attach(this)) {
-			bl->registerService();
-			IOLog("SWEET FB: AppleARMBacklight published (lavender PM660L WLED4)\n");
+	if (blOn) {
+		fBlLock = IOLockAlloc();
+		fBlLevel = 2048;                /* WLED_DEFAULT_BRIGHTNESS */
+		fBlSent = ~0u;
+		fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
+		setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
+		AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
+		if (bl != NULL && bl->init()) {
+			bl->fFB = this;
+			bl->setProperty("backlight-control", true);
+			bl->setProperty("brightness-nits", (unsigned long long)200, 32);
+			bl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
+			if (bl->attach(this)) {
+				bl->registerService();
+				IOLog("SWEET FB: AppleARMBacklight published (lavender PM660L WLED4)\n");
+			}
 		}
+		OSSafeReleaseNULL(bl);
 	}
-	OSSafeReleaseNULL(bl);
 #endif
 	uint32_t accelOn = 1;
 	(void)PE_parse_boot_argn("sweetaccel", &accelOn, sizeof(accelOn));
@@ -955,9 +957,9 @@ lavender_wled4_set(uint32_t brightness)
 			}
 		}
 	}
-	/* wled_sync_toggle(): write CLEAR (0x00) then MASK (0x0f) to latch */
-	if (sweet_spmi_lavender_write(LAV_WLED_SID, LAV_WLED_SINK_SYNC, LAV_WLED_SINK_SYNC_CLEAR) != 0 ||
-	    sweet_spmi_lavender_write(LAV_WLED_SID, LAV_WLED_SINK_SYNC, LAV_WLED_SINK_SYNC_MASK) != 0) {
+	/* wled4_sync_toggle(): write MASK (0x0f) then CLEAR (0x00) to latch */
+	if (sweet_spmi_lavender_write(LAV_WLED_SID, LAV_WLED_SINK_SYNC, LAV_WLED_SINK_SYNC_MASK) != 0 ||
+	    sweet_spmi_lavender_write(LAV_WLED_SID, LAV_WLED_SINK_SYNC, LAV_WLED_SINK_SYNC_CLEAR) != 0) {
 		return false;
 	}
 	return true;
@@ -1002,7 +1004,7 @@ AppleCLCD::setProperties(OSObject *properties)
 	sweet_bl_log("iomfb", d);
 	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("IOMFBBrightnessLevel")) : NULL;
 #if defined(ARM64_BOARD_CONFIG_LAVENDER)
-	if (n == NULL) {
+	if (n == NULL || fBlLock == NULL) {
 		return kIOReturnUnsupported;
 	}
 	uint64_t v = n->unsigned64BitValue();
@@ -1696,6 +1698,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 					fFB->setPanelLevel(level);
 				}
 			}
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+			else if (changed && fFB->fBlLock != NULL) {
+				uint32_t target = off ? 0u : level;
+				fFB->fBlSent = target;
+				fFB->setPanelLevel(target);
+			}
+#endif
 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
 		}
 		break;

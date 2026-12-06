@@ -127,6 +127,17 @@ thread_block(thread_continue_t continuation)
 	return 0;
 }
 
+static vm_offset_t keys_pon_chan, keys_gpio_chan;
+static bool keys_read(vm_offset_t chan, uint16_t addr, uint8_t *out);
+
+int
+sweet_spmi_lavender_read(unsigned sid, unsigned addr, uint8_t *out)
+{
+	vm_offset_t chan = (sid == 0u) ? keys_pon_chan :
+	    (sid == 2u) ? keys_gpio_chan : 0;
+	return keys_read(chan, (uint16_t)addr, out) ? 0 : -1;
+}
+
 #include KEYS_SOURCE
 
 static void

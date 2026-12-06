@@ -2632,7 +2632,7 @@ audio_afe_port(void)
 		}
 		audio_wait(10);
 	}
-	printf("SWEET AUDIO: AFE 0x1036 I2S config sent (16-bit 48k SD0)\n");
+	printf("SWEET AUDIO: AFE 0x102e I2S config sent (16-bit 48k SD0)\n");
 
 	if (!glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_DEVICE_START,
 	    &start, sizeof(start), 4)) {
@@ -2644,7 +2644,7 @@ audio_afe_port(void)
 		}
 		audio_wait(10);
 	}
-	printf("SWEET AUDIO: AFE 0x1036 start sent (tx %u rx %u)\n",
+	printf("SWEET AUDIO: AFE 0x102e start sent (tx %u rx %u)\n",
 	    glink_tx_msgs, glink_rx_msgs);
 }
 
@@ -2689,7 +2689,7 @@ audio_adm_open(void)
 		}
 		audio_wait(10);
 	}
-	printf("SWEET AUDIO: ADM open for 0x1036 sent (tx %u rx %u)\n",
+	printf("SWEET AUDIO: ADM open for 0x102e sent (tx %u rx %u)\n",
 	    glink_tx_msgs, glink_rx_msgs);
 }
 
@@ -2775,10 +2775,13 @@ audio_asm_route(void)
 static void
 audio_lpass_dig_codec_init(void)
 {
-	vm_offset_t cdc = ml_io_map(LPASS_CODEC_PA, 0x400u);
+	vm_offset_t cdc = codec ? codec : ml_io_map(LPASS_CODEC_PA, LPASS_CODEC_SIZE);
 	if (cdc == 0) {
 		printf("SWEET AUDIO: LPASS digital codec map failed\n");
 		return;
+	}
+	if (codec == 0) {
+		codec = cdc;
 	}
 	/* Startup: enable MCLK, PDM clock (FB), 9.6 MHz MCLK select, CDC_CONN */
 	*(volatile uint32_t *)(cdc + 0x024u) = 0x01u; /* LPASS_CDC_CLK_MCLK_CTL: MCLK_EN */

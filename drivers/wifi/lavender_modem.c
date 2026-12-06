@@ -1171,8 +1171,8 @@ lavender_modem_rmtfs_copy(uint32_t off, void *buf, uint32_t len,
 static int
 fat_read_blob(const char *name, uint32_t pa, uint32_t want)
 {
-	uint32_t cluster, size, off = 0, win = 0, used = 0;
-	vm_offset_t va = 0;
+	uint32_t cluster, size, off = 0, win = 0, used = 0, map_len = 0;
+	vm_offset_t va = 0, map_va = 0;
 	int err;
 
 	printf("SWEET MODEM: %s lookup\n", name);
@@ -1190,19 +1190,26 @@ fat_read_blob(const char *name, uint32_t pa, uint32_t want)
 		uint32_t n;
 
 		if (va == 0 || used == win) {
-			if (va != 0) {
-				ml_io_unmap(trunc_page(va),
-				    round_page(va - trunc_page(va) + win));
+			if (map_va != 0) {
+				ml_io_unmap(map_va, map_len);
+				map_va = 0;
+				va = 0;
 			}
 			win = MIN(size - off, IO_CHUNK);
+			uint32_t cur = pa + off;
+			uint32_t page_off = cur & 0x3fffu;
+			uint32_t map_pa = cur - page_off;
+			map_len = (page_off + win + 0x3fffu) & ~0x3fffu;
 			printf("SWEET MODEM: %s window %08x+%x\n", name,
-			    pa + off, win);
-			va = ml_io_map_unmappable(pa + off, win, VM_WIMG_IO);
-			if (va == 0) {
+			    cur, win);
+			map_va = ml_io_map_unmappable(map_pa, map_len,
+			    VM_WIMG_WCOMB);
+			if (map_va == 0) {
 				printf("SWEET MODEM: %s map failed at %u\n",
 				    name, off);
 				return ENOMEM;
 			}
+			va = map_va + page_off;
 			printf("SWEET MODEM: %s mapped va %08x\n", name,
 			    (uint32_t)va);
 			used = 0;
@@ -1231,9 +1238,8 @@ fat_read_blob(const char *name, uint32_t pa, uint32_t want)
 			}
 		}
 	}
-	if (va != 0) {
-		ml_io_unmap(trunc_page(va),
-		    round_page(va - trunc_page(va) + win));
+	if (map_va != 0) {
+		ml_io_unmap(map_va, map_len);
 	}
 	return err;
 }
