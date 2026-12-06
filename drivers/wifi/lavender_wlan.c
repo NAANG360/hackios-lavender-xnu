@@ -65,6 +65,7 @@ extern void read_random(void *buffer, unsigned int numBytes);
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
+extern void *lavender_alloc_wcomb_pool(uint32_t size, uint64_t *pa_out);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
 extern int lavender_modem_fw_size(const char *name, uint32_t *size);
 extern int lavender_modem_fw_read(const char *name, uint32_t off, void *dst,
@@ -3934,43 +3935,40 @@ wlan_mask_ce_spis(void)
 static bool
 wlan_pool_ensure(void)
 {
+	/*
+	 * 0739: Never call ml_io_map_wcomb() for multi-MiB DMA pools — XNU's
+	 * io_submap is only 8 MiB total for the whole kernel, so mapping 8 MiB
+	 * in io_submap deadlocked boot before mountroot(). Allocate write-combined
+	 * contiguous RAM via IOBufferMemoryDescriptor in kernel_map (262 GiB)
+	 * with zero io_submap consumption.
+	 */
 	static const uint32_t sizes[] = {
-		WLAN_DMA_POOL_SIZE, 6u * 1024u * 1024u, 4u * 1024u * 1024u, 2u * 1024u * 1024u
+		6u * 1024u * 1024u, 4u * 1024u * 1024u, 2u * 1024u * 1024u
 	};
-	vm_offset_t cva = 0, ncva = 0;
+	void *va = NULL;
+	uint64_t pa = 0;
 	uint32_t got = 0;
-	ppnum_t pn;
 
 	if (wlan_pool_va != NULL) {
 		return true;
 	}
 	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
-		if (kmem_alloc_contig(kernel_map, &cva, sizes[i], 0xfffu, 0, 0,
-		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+		va = lavender_alloc_wcomb_pool(sizes[i], &pa);
+		if (va != NULL) {
 			got = sizes[i];
 			break;
 		}
 	}
-	if (got == 0) {
-		printf("SWEET WLAN: contiguous DMA pool alloc failed (8/6/4/2 MiB)\n");
+	if (va == NULL || got == 0) {
+		printf("SWEET WLAN: contiguous WCOMB DMA pool alloc failed (6/4/2 MiB)\n");
 		return false;
 	}
-	pn = pmap_find_phys(kernel_pmap, (addr64_t)cva);
-	if (pn == 0) {
-		printf("SWEET WLAN: DMA pool pmap_find_phys failed\n");
-		return false;
-	}
-	wlan_pool_pa = ptoa_64(pn);
-	flush_dcache64((addr64_t)wlan_pool_pa, got, TRUE);
-	ncva = ml_io_map_wcomb((vm_offset_t)wlan_pool_pa, got);
-	if (ncva == 0) {
-		printf("SWEET WLAN: DMA pool ml_io_map_wcomb failed\n");
-		return false;
-	}
-	wlan_pool_va = (uint8_t *)ncva;
+	flush_dcache64((addr64_t)pa, got, TRUE);
+	wlan_pool_pa = pa;
+	wlan_pool_va = (uint8_t *)va;
 	wlan_pool_size = got;
 	wlan_pool_off = 0;
-	printf("SWEET WLAN: DMA pool %u MiB PA %llx (Normal-NC)\n",
+	printf("SWEET WLAN: DMA pool %u MiB PA %llx (kernel_map WCOMB)\n",
 	    got >> 20, (unsigned long long)wlan_pool_pa);
 	return true;
 }
@@ -7014,6 +7012,12 @@ lavender_wlan_thread(__unused void *arg, __unused wait_result_t wr_)
 		 * attach en0 + IO80211Controller (still beating wifid at ~12 s).
 		 */
 		if (wlan_mode >= 4) {
+			/*
+			 * 0739: Pre-reserve the contiguous WCOMB DMA pool asynchronously
+			 * on this thread right at boot (~t=22 s) before launchd/SpringBoard
+			 * fragment RAM, without ever blocking santoni_sdhci_init/mountroot.
+			 */
+			(void)wlan_pool_ensure();
 			uint32_t attach_wait = delay_s > 10 ? 10 : delay_s;
 			if (attach_wait > 0) {
 				wlan_wait(attach_wait * 1000);
@@ -7078,14 +7082,6 @@ lavender_wlan_probe(void)
 	}
 	started = 1;
 	wlan_mode = on;
-	/*
-	 * 0738: Pre-reserve the contiguous WCN3990 DMA pool early at boot
-	 * before launchd/SpringBoard fragment RAM (~t=22 s), so ANOC2 SMMU
-	 * page table + CE rings + WMI/HTT allocations never fail at t=170 s.
-	 */
-	if (wlan_mode >= 4) {
-		(void)wlan_pool_ensure();
-	}
 	if (kernel_thread_start(lavender_wlan_thread, NULL, &thread) ==
 	    KERN_SUCCESS) {
 		thread_deallocate(thread);

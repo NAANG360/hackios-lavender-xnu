@@ -2400,7 +2400,7 @@ glink_rx_one(void)
 			printf("SWEET AUDIO: glink rx data len %u (no APR)\n",
 			    len);
 		}
-		glink_cmd(GCMD_RX_DONE, GLINK_LCID, m.p2);
+		glink_cmd(GCMD_RX_DONE_W_REUSE, GLINK_LCID, m.p2);
 		glink_rx_advance((sizeof(h) + h.chunk + 7) & ~7u);
 		glink_rx_msgs++;
 		break;
@@ -2645,7 +2645,7 @@ audio_adm_open(void)
 	open.endpoint2 = 0xffff;
 	open.topology = ADM_TOPOLOGY_NONE;
 	open.channels = 2;
-	open.bits = 24;
+	open.bits = 16;
 	open.rate = 48000;
 	open.map[0] = 1;                /* PCM_CHANNEL_FL */
 	open.map[1] = 2;                /* PCM_CHANNEL_FR */
@@ -3016,7 +3016,9 @@ audio_pcm_write_chunk(const void *buf, uint32_t nbytes)
 	wr.buf_addr_lsw = (uint32_t)(asm_play_pa & 0xffffffffu);
 	wr.buf_addr_msw = (uint32_t)(asm_play_pa >> 32);
 	wr.mem_map_handle = asm_play_mem_handle;
+	static uint32_t asm_play_seq;
 	wr.buf_size = nbytes;
+	wr.seq_id = ++asm_play_seq;
 	wr.flags = 0u; /* 0738: bit 31 is TIMESTAMP_VALID; 0 = play immediately */
 	if (!glink_send_apr_pkt(APR_SVC_ASM, STREAM_PORT, STREAM_PORT,
 	    ASM_DATA_CMD_WRITE_V2, &wr, sizeof(wr), 30)) {

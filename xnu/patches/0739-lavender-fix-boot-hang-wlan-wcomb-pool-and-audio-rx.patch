@@ -1,0 +1,194 @@
+From: port_ios lavender
+Subject: [PATCH 0739] lavender: fix 0738 boot hang (allocate WLAN WCOMB pool in kernel_map, not 8 MiB io_submap) & audio GLINK RX reuse/ADM 16-bit
+
+1. Boot hang / Wi-Fi DMA pool (LavenderGPU.cpp, lavender_wlan.c):
+   - Patch 0738 called ml_io_map_wcomb(8 MiB) synchronously inside
+     lavender_wlan_probe() during santoni_sdhci_init(). XNU's io_submap is
+     only 8 MiB total for the whole kernel, so requesting an 8 MiB window
+     deadlocked the BSD boot thread before SWEET MODEM, SWEET KEYS, USB, and
+     mountroot() (leaving rootvnode unset and the display stuck at boot).
+   - Add lavender_alloc_wcomb_pool() in LavenderGPU.cpp backed by
+     IOBufferMemoryDescriptor + createMappingInTask(kernel_task,
+     kIOMapWriteCombineCache) in the 262 GiB kernel_map (0 bytes from
+     io_submap).
+   - Move wlan_pool_ensure() (6/4/2 MiB) out of synchronous
+     lavender_wlan_probe() to the start of the async lavender_wlan_thread().
+2. Audio (lavender_audio.c):
+   - Send GCMD_RX_DONE_W_REUSE instead of GCMD_RX_DONE in glink_rx_one() so
+     ADSP never exhausts host RX intents during continuous PCM I/O.
+   - Align ADM playback open.bits from 24 to 16 to match AFE/ASM 16-bit PCM,
+     and increment seq_id per ASM_DATA_CMD_WRITE_V2 buffer.
+---
+diff --git a/iokit/Kernel/arm/LavenderGPU.cpp b/iokit/Kernel/arm/LavenderGPU.cpp
+--- a/iokit/Kernel/arm/LavenderGPU.cpp
++++ b/iokit/Kernel/arm/LavenderGPU.cpp
+@@ -1130,3 +1130,37 @@
+ 	client->clientClose();
+ 	client->release();
+ }
++
++extern "C" void *
++lavender_alloc_wcomb_pool(uint32_t size, uint64_t * pa_out)
++{
++	IOBufferMemoryDescriptor * m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
++	    size, 0x00000000FFFFF000ULL);
++	if (m == NULL) {
++		return NULL;
++	}
++	uint64_t pa = m->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++	if (pa == 0 || pa + size > 0x100000000ULL) {
++		m->release();
++		return NULL;
++	}
++	IOMemoryMap * map = m->createMappingInTask(kernel_task, 0,
++	    kIOMapAnywhere | kIOMapWriteCombineCache);
++	if (map == NULL) {
++		m->release();
++		return NULL;
++	}
++	void * va = (void *)map->getAddress();
++	if (va == NULL) {
++		map->release();
++		m->release();
++		return NULL;
++	}
++	bzero(va, size);
++	if (pa_out != NULL) {
++		*pa_out = pa;
++	}
++	/* Permanently retained DMA pool (lives for system uptime). */
++	return va;
++}
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -65,6 +65,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
++extern void *lavender_alloc_wcomb_pool(uint32_t size, uint64_t *pa_out);
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
+ extern int lavender_modem_fw_size(const char *name, uint32_t *size);
+ extern int lavender_modem_fw_read(const char *name, uint32_t off, void *dst,
+@@ -3934,43 +3935,40 @@
+ static bool
+ wlan_pool_ensure(void)
+ {
++	/*
++	 * 0739: Never call ml_io_map_wcomb() for multi-MiB DMA pools — XNU's
++	 * io_submap is only 8 MiB total for the whole kernel, so mapping 8 MiB
++	 * in io_submap deadlocked boot before mountroot(). Allocate write-combined
++	 * contiguous RAM via IOBufferMemoryDescriptor in kernel_map (262 GiB)
++	 * with zero io_submap consumption.
++	 */
+ 	static const uint32_t sizes[] = {
+-		WLAN_DMA_POOL_SIZE, 6u * 1024u * 1024u, 4u * 1024u * 1024u, 2u * 1024u * 1024u
++		6u * 1024u * 1024u, 4u * 1024u * 1024u, 2u * 1024u * 1024u
+ 	};
+-	vm_offset_t cva = 0, ncva = 0;
++	void *va = NULL;
++	uint64_t pa = 0;
+ 	uint32_t got = 0;
+-	ppnum_t pn;
+ 
+ 	if (wlan_pool_va != NULL) {
+ 		return true;
+ 	}
+ 	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+-		if (kmem_alloc_contig(kernel_map, &cva, sizes[i], 0xfffu, 0, 0,
+-		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++		va = lavender_alloc_wcomb_pool(sizes[i], &pa);
++		if (va != NULL) {
+ 			got = sizes[i];
+ 			break;
+ 		}
+ 	}
+-	if (got == 0) {
+-		printf("SWEET WLAN: contiguous DMA pool alloc failed (8/6/4/2 MiB)\n");
++	if (va == NULL || got == 0) {
++		printf("SWEET WLAN: contiguous WCOMB DMA pool alloc failed (6/4/2 MiB)\n");
+ 		return false;
+ 	}
+-	pn = pmap_find_phys(kernel_pmap, (addr64_t)cva);
+-	if (pn == 0) {
+-		printf("SWEET WLAN: DMA pool pmap_find_phys failed\n");
+-		return false;
+-	}
+-	wlan_pool_pa = ptoa_64(pn);
+-	flush_dcache64((addr64_t)wlan_pool_pa, got, TRUE);
+-	ncva = ml_io_map_wcomb((vm_offset_t)wlan_pool_pa, got);
+-	if (ncva == 0) {
+-		printf("SWEET WLAN: DMA pool ml_io_map_wcomb failed\n");
+-		return false;
+-	}
+-	wlan_pool_va = (uint8_t *)ncva;
++	flush_dcache64((addr64_t)pa, got, TRUE);
++	wlan_pool_pa = pa;
++	wlan_pool_va = (uint8_t *)va;
+ 	wlan_pool_size = got;
+ 	wlan_pool_off = 0;
+-	printf("SWEET WLAN: DMA pool %u MiB PA %llx (Normal-NC)\n",
++	printf("SWEET WLAN: DMA pool %u MiB PA %llx (kernel_map WCOMB)\n",
+ 	    got >> 20, (unsigned long long)wlan_pool_pa);
+ 	return true;
+ }
+@@ -7014,6 +7012,12 @@
+ 		 * attach en0 + IO80211Controller (still beating wifid at ~12 s).
+ 		 */
+ 		if (wlan_mode >= 4) {
++			/*
++			 * 0739: Pre-reserve the contiguous WCOMB DMA pool asynchronously
++			 * on this thread right at boot (~t=22 s) before launchd/SpringBoard
++			 * fragment RAM, without ever blocking santoni_sdhci_init/mountroot.
++			 */
++			(void)wlan_pool_ensure();
+ 			uint32_t attach_wait = delay_s > 10 ? 10 : delay_s;
+ 			if (attach_wait > 0) {
+ 				wlan_wait(attach_wait * 1000);
+@@ -7078,14 +7082,6 @@
+ 	}
+ 	started = 1;
+ 	wlan_mode = on;
+-	/*
+-	 * 0738: Pre-reserve the contiguous WCN3990 DMA pool early at boot
+-	 * before launchd/SpringBoard fragment RAM (~t=22 s), so ANOC2 SMMU
+-	 * page table + CE rings + WMI/HTT allocations never fail at t=170 s.
+-	 */
+-	if (wlan_mode >= 4) {
+-		(void)wlan_pool_ensure();
+-	}
+ 	if (kernel_thread_start(lavender_wlan_thread, NULL, &thread) ==
+ 	    KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -2400,7 +2400,7 @@
+ 			printf("SWEET AUDIO: glink rx data len %u (no APR)\n",
+ 			    len);
+ 		}
+-		glink_cmd(GCMD_RX_DONE, GLINK_LCID, m.p2);
++		glink_cmd(GCMD_RX_DONE_W_REUSE, GLINK_LCID, m.p2);
+ 		glink_rx_advance((sizeof(h) + h.chunk + 7) & ~7u);
+ 		glink_rx_msgs++;
+ 		break;
+@@ -2645,7 +2645,7 @@
+ 	open.endpoint2 = 0xffff;
+ 	open.topology = ADM_TOPOLOGY_NONE;
+ 	open.channels = 2;
+-	open.bits = 24;
++	open.bits = 16;
+ 	open.rate = 48000;
+ 	open.map[0] = 1;                /* PCM_CHANNEL_FL */
+ 	open.map[1] = 2;                /* PCM_CHANNEL_FR */
+@@ -3016,7 +3016,9 @@
+ 	wr.buf_addr_lsw = (uint32_t)(asm_play_pa & 0xffffffffu);
+ 	wr.buf_addr_msw = (uint32_t)(asm_play_pa >> 32);
+ 	wr.mem_map_handle = asm_play_mem_handle;
++	static uint32_t asm_play_seq;
+ 	wr.buf_size = nbytes;
++	wr.seq_id = ++asm_play_seq;
+ 	wr.flags = 0u; /* 0738: bit 31 is TIMESTAMP_VALID; 0 = play immediately */
+ 	if (!glink_send_apr_pkt(APR_SVC_ASM, STREAM_PORT, STREAM_PORT,
+ 	    ASM_DATA_CMD_WRITE_V2, &wr, sizeof(wr), 30)) {

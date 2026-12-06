@@ -1130,3 +1130,37 @@ LavenderGPUSelfTest(void)
 	client->clientClose();
 	client->release();
 }
+
+extern "C" void *
+lavender_alloc_wcomb_pool(uint32_t size, uint64_t * pa_out)
+{
+	IOBufferMemoryDescriptor * m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache,
+	    size, 0x00000000FFFFF000ULL);
+	if (m == NULL) {
+		return NULL;
+	}
+	uint64_t pa = m->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+	if (pa == 0 || pa + size > 0x100000000ULL) {
+		m->release();
+		return NULL;
+	}
+	IOMemoryMap * map = m->createMappingInTask(kernel_task, 0,
+	    kIOMapAnywhere | kIOMapWriteCombineCache);
+	if (map == NULL) {
+		m->release();
+		return NULL;
+	}
+	void * va = (void *)map->getAddress();
+	if (va == NULL) {
+		map->release();
+		m->release();
+		return NULL;
+	}
+	bzero(va, size);
+	if (pa_out != NULL) {
+		*pa_out = pa;
+	}
+	/* Permanently retained DMA pool (lives for system uptime). */
+	return va;
+}
