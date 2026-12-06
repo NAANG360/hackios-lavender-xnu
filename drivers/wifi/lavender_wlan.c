@@ -3321,7 +3321,9 @@ wlan_glink_start(struct smem_part_hdr *part)
 #define RPM_CHAN          "rpm_requests"
 #define RPM_RSC_LDOA      0x616f646cu   /* "ldoa" */
 #define RPM_RSC_CLK_BUF_A 0x616b6c63u   /* "clka" */
+#define RPM_RSC_AGGR_CLK  0x72676761u   /* "aggr" (QCOM_SMD_RPM_AGGR_CLK) */
 #define RPM_KEY_PCCB      0x62636370u   /* "pccb" pin-ctrl clk buffer */
+#define RPM_KEY_KHZ       0x007a484bu   /* "KHz" (QCOM_RPM_SMD_KEY_RATE) */
 #define GICD_PA           0x17a00000u
 #define GICD_SIZE         0x10000u
 #define GICD_ICENABLER6   0x198u        /* disable SPI 168 from trapping sleh_irq */
@@ -3853,6 +3855,23 @@ wlan_rails_on(void)
 		(void)rpm_request_ex(RPM_RSC_CLK_BUF_A, 4, RPM_SET_SLEEP,
 		    kc, vc, 2);
 		rpm_wait_rx(gicd, 250, NULL, want);
+
+		/*
+		 * 0741: 1:1 Linux clk-smd-rpm.c (sdm660_aggre2_noc_clk -> aggre2_noc_smmu_clk).
+		 * arm,smmu-anoc2@16c0000 requires QCOM_SMD_RPM_AGGR_CLK id=2 at 1000 KHz
+		 * before any context bank register write; without this vote, CB writes wedge.
+		 */
+		{
+			uint32_t kag[1] = { RPM_KEY_KHZ };
+			uint32_t vag[1] = { 1000u };
+			printf("SWEET RPM: step3 aggre2_noc_clk (aggr id=2) active+sleep 1000 KHz\n");
+			want = rpm_ack_cnt + 1u;
+			(void)rpm_request_ex(RPM_RSC_AGGR_CLK, 2, RPM_SET_ACTIVE, kag, vag, 1);
+			rpm_wait_rx(gicd, 250, NULL, want);
+			want = rpm_ack_cnt + 1u;
+			(void)rpm_request_ex(RPM_RSC_AGGR_CLK, 2, RPM_SET_SLEEP, kag, vag, 1);
+			rpm_wait_rx(gicd, 250, NULL, want);
+		}
 	}
 	printf("SWEET RPM: votes done acks=%u tx %x/%x rx %x/%x\n", rpm_ack_cnt,
 	    rpm_rd32(rpm_tx_off), rpm_rd32(rpm_tx_off + 4),
@@ -4087,16 +4106,25 @@ anoc2_smmu_identity(uint32_t sid, uint32_t mask, const char *name)
 	}
 	gr1 = s + psize;
 	cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
-	printf("SWEET WLAN: anoc2 S1-bypass CB%u off %#llx: writing CBAR\n",
+	/*
+	 * 0741: 1:1 Linux drivers/iommu/arm-smmu.c arm_smmu_write_context_bank()
+	 * for DOMAIN_ATTR_S1_BYPASS (non-coherent):
+	 *   CBA2R = RW64_64BIT (1)
+	 *   CBAR  = S1_TRANS_S2_BYPASS (1<<16) | MEMATTR_WB (0xf<<12) | BPSHCFG_NSH (3<<8)
+	 *   SCTLR = TRE | AFE | CFRE | CFIE | S1_ASIDPNE | SHCFG_NSH (3<<22), M=0
+	 *   S2CR  = TYPE_TRANS (0<<16) | SHCFG_NSH (3<<8) | cb
+	 */
+	printf("SWEET WLAN: anoc2 S1-bypass CB%u off %#llx: writing CBA2R+CBAR\n",
 	    cb, (unsigned long long)((uint64_t)npage * psize + (uint64_t)cb * psize));
-	w32(gr1, 0x000u + 4u * cb, (1u << 16));        /* CBAR: S1 translate, S2 bypass */
+	w32(gr1, 0x800u + 4u * cb, 1u);
+	w32(gr1, 0x000u + 4u * cb, (1u << 16) | (0xfu << 12) | (3u << 8));
 	mb();
 	printf("SWEET WLAN: anoc2 CB%u CBAR=%08x, writing SCTLR (M=0 bypass)\n",
 	    cb, r32(gr1, 0x000u + 4u * cb));
-	w32(cbp, 0x58u, 0xFFFFFFFFu);                  /* FSR clear */
-	w32(cbp, 0x0u, (1u << 5) | (1u << 6));         /* CFRE | CFIE, M=0 (S1 bypass) */
+	w32(cbp, 0x58u, 0xFFFFFFFFu);
+	w32(cbp, 0x0u, (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6) | (1u << 12) | (3u << 22));
 	mb();
-	w32(s, 0xC00u + 4u * slot, cb);
+	w32(s, 0xC00u + 4u * slot, (3u << 8) | cb);
 	w32(s, 0x800u + 4u * slot, (1u << 31) | (mask << 16) | sid);
 	mb();
 	smr = r32(s, 0x800u + 4u * slot);

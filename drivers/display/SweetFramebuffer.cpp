@@ -76,6 +76,8 @@ extern "C" void sweet_dcache_clean(vm_offset_t addr, unsigned length);  /* osfmk
 #if defined(ARM64_BOARD_CONFIG_LAVENDER)
 extern "C" void lavender_gpu_flush_phys(uint64_t pa, uint64_t len);
 extern "C" void lavender_gpu_wait_idle(void);
+extern "C" int sweet_spmi_lavender_read(unsigned sid, unsigned addr, uint8_t *out);
+extern "C" int sweet_spmi_lavender_write(unsigned sid, unsigned addr, uint8_t val);
 #endif
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
@@ -394,6 +396,30 @@ AppleCLCD::start(IOService *provider)
 		}
 		OSSafeReleaseNULL(bl);
 	}
+#elif defined(ARM64_BOARD_CONFIG_LAVENDER)
+	/*
+	 * 0741: Publish AppleARMBacklight for PM660L WLED4 hardware brightness control
+	 * (enabled by default; pass sweetbl=0 to disable).
+	 */
+	fBlLock = IOLockAlloc();
+	fBlLevel = 2048;                        /* WLED_DEFAULT_BRIGHTNESS */
+	fBlSent = ~0u;
+	fBlCall = thread_call_allocate(&AppleCLCD::blWork, this);
+	setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
+	uint32_t blOn = 1;
+	(void)PE_parse_boot_argn("sweetbl", &blOn, sizeof(blOn));
+	AppleARMBacklight *bl = blOn ? OSTypeAlloc(AppleARMBacklight) : NULL;
+	if (bl != NULL && bl->init()) {
+		bl->fFB = this;
+		bl->setProperty("backlight-control", true);
+		bl->setProperty("brightness-nits", (unsigned long long)200, 32);
+		bl->setProperty("max-nits", (unsigned long long)SWEET_FB_MAX_NITS, 32);
+		if (bl->attach(this)) {
+			bl->registerService();
+			IOLog("SWEET FB: AppleARMBacklight published (lavender PM660L WLED4)\n");
+		}
+	}
+	OSSafeReleaseNULL(bl);
 #endif
 	uint32_t accelOn = 1;
 	(void)PE_parse_boot_argn("sweetaccel", &accelOn, sizeof(accelOn));
@@ -877,9 +903,82 @@ AppleCLCD::setPanelOn(bool on)
 	IOLog("SWEET FB: panel display %s: %s\n", on ? "on" : "off", done ? "done" : "NO DONE");
 }
 
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+/*
+ * 0741: 1:1 port of Linux drivers/video/backlight/qcom-spmi-wled.c (WLED4 on PM660L).
+ * DTB: /soc/qcom,spmi@800f000/qcom,pm660l@3/qcom,leds@d800
+ *   SID = 3, ctrl_addr = 0xd800, sink_addr = 0xd900, strings = 0, 1 (max 4095).
+ */
+#define LAV_WLED_SID                  3u
+#define LAV_WLED_CTRL_MOD_ENABLE      0xd846u
+#define LAV_WLED_CTRL_MOD_EN_BIT      0x80u
+#define LAV_WLED_SINK_SYNC            0xd947u
+#define LAV_WLED_SINK_SYNC_CLEAR      0x00u
+#define LAV_WLED_SINK_SYNC_MASK       0x0fu
+#define LAV_WLED_SINK_BRIGHT_LSB(n)   (0xd957u + ((n) * 0x10u))
+#define LAV_WLED_SINK_BRIGHT_MSB(n)   (0xd958u + ((n) * 0x10u))
+#define LAV_WLED_MAX_BRIGHTNESS       4095u
+#define LAV_WLED_LOW_LIMIT            16u     /* 0.4% of 4095 per qcom-spmi-wled.c */
+
+static bool
+lavender_wled4_set(uint32_t brightness)
+{
+	if (brightness > LAV_WLED_MAX_BRIGHTNESS) {
+		brightness = LAV_WLED_MAX_BRIGHTNESS;
+	}
+	if (brightness > 0 && brightness < LAV_WLED_LOW_LIMIT) {
+		brightness = LAV_WLED_LOW_LIMIT;
+	}
+	uint8_t mod_en = 0;
+	(void)sweet_spmi_lavender_read(LAV_WLED_SID, LAV_WLED_CTRL_MOD_ENABLE, &mod_en);
+	if (brightness > 0) {
+		uint8_t lsb = (uint8_t)(brightness & 0xffu);
+		uint8_t msb = (uint8_t)((brightness >> 8) & 0x0fu);
+		for (uint32_t i = 0; i < 2; i++) {
+			if (sweet_spmi_lavender_write(LAV_WLED_SID, LAV_WLED_SINK_BRIGHT_LSB(i), lsb) != 0 ||
+			    sweet_spmi_lavender_write(LAV_WLED_SID, LAV_WLED_SINK_BRIGHT_MSB(i), msb) != 0) {
+				return false;
+			}
+		}
+		if ((mod_en & LAV_WLED_CTRL_MOD_EN_BIT) == 0) {
+			if (sweet_spmi_lavender_write(LAV_WLED_SID, LAV_WLED_CTRL_MOD_ENABLE,
+			    (uint8_t)(mod_en | LAV_WLED_CTRL_MOD_EN_BIT)) != 0) {
+				return false;
+			}
+			IOSleep(10); /* WLED_SOFT_START_DLY_US = 10000 */
+		}
+	} else {
+		if ((mod_en & LAV_WLED_CTRL_MOD_EN_BIT) != 0) {
+			if (sweet_spmi_lavender_write(LAV_WLED_SID, LAV_WLED_CTRL_MOD_ENABLE,
+			    (uint8_t)(mod_en & ~LAV_WLED_CTRL_MOD_EN_BIT)) != 0) {
+				return false;
+			}
+		}
+	}
+	/* wled_sync_toggle(): write CLEAR (0x00) then MASK (0x0f) to latch */
+	if (sweet_spmi_lavender_write(LAV_WLED_SID, LAV_WLED_SINK_SYNC, LAV_WLED_SINK_SYNC_CLEAR) != 0 ||
+	    sweet_spmi_lavender_write(LAV_WLED_SID, LAV_WLED_SINK_SYNC, LAV_WLED_SINK_SYNC_MASK) != 0) {
+		return false;
+	}
+	return true;
+}
+#endif
+
 void
 AppleCLCD::setPanelLevel(uint32_t level)
 {
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	if (fBlLock == NULL) {
+		return;
+	}
+	IOLockLock(fBlLock);
+	bool done = lavender_wled4_set(level);
+	IOLockUnlock(fBlLock);
+	static uint32_t logs;
+	if (logs++ < 8 || !done) {
+		IOLog("SWEET FB: WLED4 level %u/4095: %s\n", level, done ? "done" : "ERR");
+	}
+#else
 	uint8_t cmd[3] = { 0x51, (uint8_t)(level >> 8), (uint8_t)level };   /* MSB first */
 	IOLockLock(fBlLock);
 	bool done = dsiDcsLong(cmd, sizeof(cmd));
@@ -888,6 +987,7 @@ AppleCLCD::setPanelLevel(uint32_t level)
 	if (logs++ < 8 || !done) {
 		IOLog("SWEET FB: panel level %#x: %s\n", level, done ? "done" : "NO DONE");
 	}
+#endif
 }
 
 /*
@@ -901,6 +1001,21 @@ AppleCLCD::setProperties(OSObject *properties)
 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
 	sweet_bl_log("iomfb", d);
 	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("IOMFBBrightnessLevel")) : NULL;
+#if defined(ARM64_BOARD_CONFIG_LAVENDER)
+	if (n == NULL) {
+		return kIOReturnUnsupported;
+	}
+	uint64_t v = n->unsigned64BitValue();
+	setProperty("IOMFBBrightnessLevel", v, 32);
+	/* 0..SWEET_FB_MAX_NITS (16.16) -> PM660L WLED4 16..4095 */
+	uint64_t level = (v * (uint64_t)LAV_WLED_MAX_BRIGHTNESS) / ((uint64_t)SWEET_FB_MAX_NITS << 16);
+	if (level > LAV_WLED_MAX_BRIGHTNESS) {
+		level = LAV_WLED_MAX_BRIGHTNESS;
+	}
+	if (level < LAV_WLED_LOW_LIMIT) {
+		level = LAV_WLED_LOW_LIMIT;
+	}
+#else
 	if (n == NULL || fDsi == NULL) {
 		return kIOReturnUnsupported;
 	}
@@ -914,6 +1029,7 @@ AppleCLCD::setProperties(OSObject *properties)
 	if (level < 1) {
 		level = 1;
 	}
+#endif
 	IOLockLock(fLock);
 	fBlLevel = (uint32_t)level;
 	IOLockUnlock(fLock);
@@ -1030,11 +1146,22 @@ AppleCLCD::waitCtlFlush(void)
 		return;
 	}
 	uint32_t mask = fFlushMask ? fFlushMask : 0x20001u;
-	for (uint32_t i = 0; i < 200; i++) {
+	/*
+	 * 0741: Spin briefly (0.2 ms) to catch an imminent vsync with zero wake
+	 * latency, then yield the core via IOSleep(1) so backboardd/SpringBoard
+	 * are not starved by a 16 ms CPU spinloop on every frame.
+	 */
+	for (uint32_t i = 0; i < 4; i++) {
 		if ((fCtl0[0x18 / 4] & mask) == 0) {
 			return;
 		}
-		delay(100);
+		delay(50);
+	}
+	for (uint32_t i = 0; i < 20; i++) {
+		if ((fCtl0[0x18 / 4] & mask) == 0) {
+			return;
+		}
+		IOSleep(1);
 	}
 }
 
@@ -1099,7 +1226,8 @@ AppleCLCD::directPresent(const uint8_t *rec)
 		return true;
 	}
 	bool ok = false;
-	if (s->scanoutPhys != 0 && s->bytesPerElement == 4 &&
+	bool canFlipVA = (fFlip[0] != NULL && s->memory != NULL);
+	if ((canFlipVA || s->scanoutPhys != 0) && s->bytesPerElement == 4 &&
 	    s->width >= fWidth && s->height >= fHeight) {
 		/* full-screen surface: panel window at the logical offset */
 		uint32_t ox = (s->width - fWidth) / 2, oy = (s->height - fHeight) / 2;
@@ -1107,31 +1235,44 @@ AppleCLCD::directPresent(const uint8_t *rec)
 			ox = (uint32_t)fOffX;
 			oy = (uint32_t)fOffY;
 		}
-		uint64_t pa = s->scanoutPhys + s->offset + (uint64_t)oy * s->bytesPerRow + (uint64_t)ox * 4;
-		if ((pa & 0xf) == 0 && pa + (uint64_t)fHeight * s->bytesPerRow < (1ull << 32)) {
+		uint64_t byteOff = s->offset + (uint64_t)oy * s->bytesPerRow + (uint64_t)ox * 4;
+		uint64_t byteLen = (uint64_t)fHeight * s->bytesPerRow;
+		uint64_t pa = s->scanoutPhys ? (s->scanoutPhys + byteOff) : 0;
+		bool paOk = (pa != 0 && (pa & 0xf) == 0 && pa + byteLen < (1ull << 32));
+		if (canFlipVA || paOk) {
 			uintptr_t va = s->kernelAddress();
 			if (va != 0) {
 #if defined(ARM64_BOARD_CONFIG_LAVENDER)
-				/*
-				 * 0728/0730: Wait for Adreno idle and invalidate CPU dcache only
-				 * for cached RAM surfaces (never on fSurface / 0x9d400000 carve-out
-				 * or WC mappings, where flush_dcache64 wedges/faults).
-				 */
 				lavender_gpu_wait_idle();
 				if (s != fSurface && s->mapCache == kIOMapDefaultCache) {
-					lavender_gpu_flush_phys(pa, (uint64_t)fHeight * s->bytesPerRow);
+					if (paOk) {
+						lavender_gpu_flush_phys(pa, byteLen);
+					} else if (s->memory != NULL) {
+						IOByteCount pos = (IOByteCount)byteOff;
+						IOByteCount end = pos + (IOByteCount)byteLen;
+						IOByteCount mlen = s->memory->getLength();
+						if (end > mlen) {
+							end = mlen;
+						}
+						while (pos < end) {
+							IOByteCount segLen = 0;
+							uint64_t segPa = s->memory->getPhysicalSegment(pos, &segLen, kIOMemoryMapperNone);
+							if (segPa == 0 || segLen == 0) {
+								break;
+							}
+							if (pos + segLen > end) {
+								segLen = end - pos;
+							}
+							lavender_gpu_flush_phys(segPa, segLen);
+							pos += segLen;
+						}
+					}
 				}
 #endif
-				/*
-				 * Copy into our back buffer and flip: CoreAnimation may start the
-				 * next frame in this surface at once, so scanning it directly let
-				 * the panel show frames half drawn. Cached to cached, a few ms.
-				 */
 				if (fFlip[0] != NULL) {
-					flipFrom((const uint8_t *)(va + s->offset + (uint64_t)oy * s->bytesPerRow + (uint64_t)ox * 4),
-					    s->bytesPerRow);
+					flipFrom((const uint8_t *)(va + byteOff), s->bytesPerRow);
 				} else {
-					sweet_dcache_clean((vm_offset_t)(va + s->offset + (uint64_t)oy * s->bytesPerRow), (unsigned)((uint64_t)fHeight * s->bytesPerRow));
+					sweet_dcache_clean((vm_offset_t)(va + s->offset + (uint64_t)oy * s->bytesPerRow), (unsigned)byteLen);
 					scanFrom(pa, s->bytesPerRow);
 				}
 				ok = true;

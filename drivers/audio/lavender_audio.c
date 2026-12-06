@@ -322,11 +322,18 @@ struct smp2p_entry {
 #define AFE_PARAM_ID_I2S_CONFIG        0x0001020Du
 #define AFE_MODULE_CLOCK_SET           0x0001028Fu
 #define AFE_PARAM_ID_CLOCK_SET         0x00010290u
-#define AFE_CLK_INT4_MI2S_IBIT         0x00000113u
-#define AFE_PORT_INT4_MI2S_RX          0x1036u
-/* 0732: Built-in mic AFE TX port (INT3_MI2S_TX) and bit clock. */
-#define AFE_CLK_INT3_MI2S_IBIT         0x00000111u
+/*
+ * 0741: 1:1 Linux sdm660-xiaomi-lavender-common.dtsi + q6afe.h:
+ *   Playback: LPI_MI2S_RX_0 = INT0_MI2S_RX (0x102e), IBIT clk 0x10f
+ *   Capture:  LPI_MI2S_TX_3 = INT3_MI2S_TX (0x1035), IBIT clk 0x112
+ *   Digital codec MCLK & core: INT_MCLK_0 (0x305) & DIGITAL_CODEC_CORE (0x303) @ 9.6 MHz
+ */
+#define AFE_CLK_INT0_MI2S_IBIT         0x0000010fu
+#define AFE_PORT_INT0_MI2S_RX          0x102eu
+#define AFE_CLK_INT3_MI2S_IBIT         0x00000112u
 #define AFE_PORT_INT3_MI2S_TX          0x1035u
+#define AFE_CLK_DIGITAL_CODEC_CORE     0x00000303u
+#define AFE_CLK_INT_MCLK_0             0x00000305u
 
 /* ADM, F6: playback (speaker) and capture (mic) device paths. */
 #define APR_SVC_ASM                    7u
@@ -499,7 +506,7 @@ static void
 audio_announce(const char *what)
 {
 	printf("SWEET AUDIO: about to %s\n", what);
-	audio_wait(2000);
+	audio_wait(50);
 }
 
 static void
@@ -2550,13 +2557,36 @@ audio_afe_port(void)
 	} __attribute__((packed)) pkt;
 	struct {
 		uint16_t port_id, reserved;
-	} __attribute__((packed)) start = { AFE_PORT_INT4_MI2S_RX, 0 };
+	} __attribute__((packed)) start = { AFE_PORT_INT0_MI2S_RX, 0 };
 	uint32_t ms;
 
 	if (audio_step < 10) {
 		return;
 	}
-	audio_announce("AFE INT4_MI2S_RX (0x1036) clock, I2S config and start");
+	audio_announce("AFE INT0_MI2S_RX (0x102e) + MCLK0/DigCodec clocks, I2S config and start");
+
+	/* 0741: Enable INT_MCLK_0 (0x305) & INTERNAL_DIGITAL_CODEC_CORE (0x303) @ 9.6 MHz (sdm630.dtsi). */
+	static const uint32_t mclks[2] = { AFE_CLK_INT_MCLK_0, AFE_CLK_DIGITAL_CODEC_CORE };
+	for (uint32_t ci = 0; ci < 2; ci++) {
+		memset(&clk_pkt, 0, sizeof(clk_pkt));
+		clk_pkt.payload_size = 12 + sizeof(clk_pkt.clk);
+		clk_pkt.module = AFE_MODULE_CLOCK_SET;
+		clk_pkt.param = AFE_PARAM_ID_CLOCK_SET;
+		clk_pkt.size = sizeof(clk_pkt.clk);
+		clk_pkt.clk.version = 1;
+		clk_pkt.clk.id = mclks[ci];
+		clk_pkt.clk.hz = 9600000;
+		clk_pkt.clk.attribute = 0; /* LPASS_CLK_ATTRIBUTE_COUPLE_NO */
+		clk_pkt.clk.root = 0;
+		clk_pkt.clk.enable = 1;
+		(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_SVC_CMD_SET_PARAM, &clk_pkt,
+		    sizeof(clk_pkt), 30u + ci);
+		for (ms = 0; ms < 200; ms += 10) {
+			while (glink_rx_one()) {
+			}
+			audio_wait(10);
+		}
+	}
 
 	/* The MI2S bit clock: 48 kHz * 16 bits * 2 channels = 1.536 MHz. */
 	memset(&clk_pkt, 0, sizeof(clk_pkt));
@@ -2565,22 +2595,22 @@ audio_afe_port(void)
 	clk_pkt.param = AFE_PARAM_ID_CLOCK_SET;
 	clk_pkt.size = sizeof(clk_pkt.clk);
 	clk_pkt.clk.version = 1;
-	clk_pkt.clk.id = AFE_CLK_INT4_MI2S_IBIT;
+	clk_pkt.clk.id = AFE_CLK_INT0_MI2S_IBIT;
 	clk_pkt.clk.hz = 48000 * 16 * 2;
 	clk_pkt.clk.attribute = 4;      /* INVERT_COUPLE_NO */
 	clk_pkt.clk.root = 0;
 	clk_pkt.clk.enable = 1;
 	(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_SVC_CMD_SET_PARAM, &clk_pkt,
 	    sizeof(clk_pkt), 2);
-	for (ms = 0; ms < 1000; ms += 10) {
+	for (ms = 0; ms < 300; ms += 10) {
 		while (glink_rx_one()) {
 		}
 		audio_wait(10);
 	}
-	printf("SWEET AUDIO: AFE MI2S clock 0x113 at %u Hz sent\n", 1536000u);
+	printf("SWEET AUDIO: AFE INT0_MI2S_RX clk 0x10f + MCLK0 0x305 + DigCore 0x303 sent\n");
 
 	memset(&pkt, 0, sizeof(pkt));
-	pkt.port_id = AFE_PORT_INT4_MI2S_RX;
+	pkt.port_id = AFE_PORT_INT0_MI2S_RX;
 	pkt.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
 	pkt.param = AFE_PARAM_ID_I2S_CONFIG;
 	pkt.size = sizeof(pkt.cfg);
@@ -2638,10 +2668,10 @@ audio_adm_open(void)
 	if (audio_step < 11) {
 		return;
 	}
-	audio_announce("ADM device open (COPP) for INT4_MI2S_RX 0x1036");
+	audio_announce("ADM device open (COPP) for INT0_MI2S_RX 0x102e");
 	memset(&open, 0, sizeof(open));
 	open.mode = ADM_PATH_PLAYBACK;
-	open.endpoint1 = AFE_PORT_INT4_MI2S_RX;
+	open.endpoint1 = AFE_PORT_INT0_MI2S_RX;
 	open.endpoint2 = 0xffff;
 	open.topology = ADM_TOPOLOGY_NONE;
 	open.channels = 2;
@@ -2738,30 +2768,84 @@ audio_asm_route(void)
  * 0732: Power on PM660L analog speaker (DAC + boost) and microphone bias
  * (MICBIAS1/2) over SPMI SID 3 (0xf000..0xf1ff).
  */
+/*
+ * 0741: 1:1 Linux msm8916-wcd-digital.c (0x152c0000) + msm8916-wcd-analog.c
+ * (PM660L SID 3 0xf000..0xf1ff) speaker + earpiece + mic bring-up.
+ */
+static void
+audio_lpass_dig_codec_init(void)
+{
+	vm_offset_t cdc = ml_io_map(LPASS_CODEC_PA, 0x400u);
+	if (cdc == 0) {
+		printf("SWEET AUDIO: LPASS digital codec map failed\n");
+		return;
+	}
+	/* Startup: enable MCLK, PDM clock (FB), 9.6 MHz MCLK select, CDC_CONN */
+	*(volatile uint32_t *)(cdc + 0x024u) = 0x01u; /* LPASS_CDC_CLK_MCLK_CTL: MCLK_EN */
+	*(volatile uint32_t *)(cdc + 0x028u) = 0x03u; /* LPASS_CDC_CLK_PDM_CTL: PDM_EN | PDM_CLK_SEL_FB */
+	*(volatile uint32_t *)(cdc + 0x0a4u) = 0x01u; /* LPASS_CDC_TOP_CTL: 9.6 MHz */
+	*(volatile uint32_t *)(cdc + 0x01cu) = 0x04u; /* LPASS_CDC_CLK_OTHR_CTL: CDC_CONN */
+	/* hw_params: 16-bit (bit 5) + I2S_CLK_EN (bit 4) + 48 kHz (0x3) */
+	*(volatile uint32_t *)(cdc + 0x00cu) = 0x33u; /* LPASS_CDC_CLK_RX_I2S_CTL */
+	*(volatile uint32_t *)(cdc + 0x010u) = 0x33u; /* LPASS_CDC_CLK_TX_I2S_CTL */
+	/* Enable RX1, RX2, RX3 interpolators + TX1 decimator clocks */
+	*(volatile uint32_t *)(cdc + 0x020u) = 0x07u; /* LPASS_CDC_CLK_RX_B1_CTL */
+	*(volatile uint32_t *)(cdc + 0x018u) = 0x01u; /* LPASS_CDC_CLK_TX_CLK_EN_B1_CTL */
+	/* Routing: I2S RX1->RX1, I2S RX2->RX2, I2S RX1+RX2->RX3 (speaker), ADC1->DEC1 */
+	*(volatile uint32_t *)(cdc + 0x180u) = 0x01u; /* CONN_RX1_B1_CTL */
+	*(volatile uint32_t *)(cdc + 0x18cu) = 0x02u; /* CONN_RX2_B1_CTL */
+	*(volatile uint32_t *)(cdc + 0x198u) = 0x11u; /* CONN_RX3_B1_CTL: RX1 (1) | RX2 (2<<3) */
+	*(volatile uint32_t *)(cdc + 0x1a0u) = 0x01u; /* CONN_TX_B1_CTL: ADC1 -> DEC1 */
+	/* Unmute RX1/RX2/RX3 + 0 dB gain + latch */
+	*(volatile uint32_t *)(cdc + 0x054u) = 0x00u; /* RX1_B6_CTL unmute */
+	*(volatile uint32_t *)(cdc + 0x074u) = 0x00u; /* RX2_B6_CTL unmute */
+	*(volatile uint32_t *)(cdc + 0x094u) = 0x00u; /* RX3_B6_CTL unmute */
+	*(volatile uint32_t *)(cdc + 0x05cu) = 0x00u; /* RX1_VOL_CTL_B2 0dB */
+	*(volatile uint32_t *)(cdc + 0x07cu) = 0x00u; /* RX2_VOL_CTL_B2 0dB */
+	*(volatile uint32_t *)(cdc + 0x09cu) = 0x00u; /* RX3_VOL_CTL_B2 0dB */
+	*(volatile uint32_t *)(cdc + 0x0a0u) = 0x01u; /* TOP_GAIN_UPDATE */
+	__asm__ volatile("dsb sy" ::: "memory");
+	printf("SWEET AUDIO: LPASS dig-codec 0x152c0000: MCLK=%02x PDM=%02x RXI2S=%02x RXB1=%02x RX3CONN=%02x\n",
+	    *(volatile uint32_t *)(cdc + 0x024u) & 0xffu,
+	    *(volatile uint32_t *)(cdc + 0x028u) & 0xffu,
+	    *(volatile uint32_t *)(cdc + 0x00cu) & 0xffu,
+	    *(volatile uint32_t *)(cdc + 0x020u) & 0xffu,
+	    *(volatile uint32_t *)(cdc + 0x198u) & 0xffu);
+}
+
 static void
 audio_pm660l_enable_spk_mic(void)
 {
 	static const struct {
 		uint16_t reg;
+		uint8_t mask;
 		uint8_t val;
 		const char *name;
 	} seq[] = {
-		/* Digital codec top/analog/digital clocks */
-		{ 0x0048, 0x01, "DIG_TOP_CLK" },
-		{ 0x0049, 0x01, "DIG_ANA_CLK" },
-		{ 0x004A, 0x01, "DIG_DIG_CLK" },
-		/* Speaker RX bias, DAC, power stage, and boost */
-		{ 0x0193, 0x80, "RX_BIAS_DAC" },
-		{ 0x01C0, 0x1F, "CURRENT_LIMIT" },
-		{ 0x01C1, 0x10, "OUTPUT_VOLTAGE" },
-		{ 0x01C3, 0x80, "BOOST_EN_CTL" },
-		{ 0x01B0, 0x80, "SPKR_DAC_CTL" },
-		{ 0x01B5, 0x80, "SPKR_PWRSTG" },
+		/* 1:1 msm8916-wcd-analog.c: release DIG reset & enable MCLK/ANA/DIG clocks */
+		{ 0x0046, 0x80, 0x80, "DIG_RST_CTL" },       /* DIG_SW_RST_N_REMOVE_RESET */
+		{ 0x0048, 0x0C, 0x0C, "DIG_TOP_CLK" },       /* A_MCLK_EN | A_MCLK2_EN */
+		{ 0x0049, 0x33, 0x33, "DIG_ANA_CLK" },       /* EAR_HPHL/R | SPKR_CLK | TXA_CLK25 */
+		{ 0x004A, 0xD7, 0xD7, "DIG_DIG_CLK" },       /* RXD1/2/3 | TXD | NCP | RXD_PDM */
+		{ 0x0050, 0x03, 0x00, "CONN_TX1_CTL" },      /* SERIAL_TX1 = ADC1 */
+		{ 0x0055, 0x01, 0x01, "CONN_RX3_CTL" },      /* PDM_RX3 -> SPK DAC */
+		/* RX bias + DAC ref + Speaker VBAT LDO */
+		{ 0x0193, 0x81, 0x81, "RX_BIAS_DAC" },       /* RX_BIAS | DAC_REF */
+		{ 0x019E, 0x01, 0x01, "RX_EAR_CTL" },        /* SPK_VBAT_LDO_EN */
+		/* Speaker boost + DAC + power stage + Class-D PA (exact pm8916_wcd_analog_enable_spk_pa) */
+		{ 0x01C0, 0x1F, 0x1F, "CURRENT_LIMIT" },
+		{ 0x01C1, 0x10, 0x10, "OUTPUT_VOLTAGE" },
+		{ 0x01C3, 0x80, 0x80, "BOOST_EN_CTL" },
+		{ 0x01B0, 0x90, 0x80, "SPKR_DAC_CTL" },      /* DAC_EN=1, DAC_RESET=0 (normal) */
+		{ 0x01B5, 0xE1, 0xE1, "SPKR_PWRSTG" },       /* DAC_EN | BBM | HBRDGE | CLAMP */
+		{ 0x01B2, 0xEF, 0xEF, "SPKR_DRV_CTL" },      /* CLASSD_PA_EN | SPKR_DRV_CTL_DEF_VAL */
 		/* Built-in mic bias 1 & 2 */
-		{ 0x0140, 0x80, "MICB_1_EN" },
-		{ 0x0144, 0x80, "MICB_2_EN" },
+		{ 0x0140, 0x80, 0x80, "MICB_1_EN" },
+		{ 0x0144, 0x80, 0x80, "MICB_2_EN" },
 	};
 	unsigned ok = 0;
+
+	audio_lpass_dig_codec_init();
 
 	for (uint32_t i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
 		uint8_t before = 0, after = 0;
@@ -2770,9 +2854,9 @@ audio_pm660l_enable_spk_mic(void)
 			rerr = sweet_spmi_lavender_read(3, 0xf000u + seq[i].reg, &before);
 			if (rerr != 0) audio_wait(5);
 		}
+		uint8_t next = (uint8_t)((before & ~seq[i].mask) | (seq[i].val & seq[i].mask));
 		for (int t = 0; t < 3 && werr != 0; t++) {
-			werr = sweet_spmi_lavender_write(3, 0xf000u + seq[i].reg,
-			    (uint8_t)(before | seq[i].val));
+			werr = sweet_spmi_lavender_write(3, 0xf000u + seq[i].reg, next);
 			if (werr != 0) audio_wait(5);
 		}
 		if (werr == 0) {

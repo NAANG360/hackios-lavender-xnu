@@ -283,19 +283,24 @@ io_zero_pa(uint32_t pa, uint32_t n)
 	uint32_t off = 0;
 
 	while (off < n) {
+		/*
+		 * 0741: Always map on 16 KiB page boundaries with VM_WIMG_WCOMB so
+		 * unaligned tail zeroes (e.g. MODEM.B17 at 0x8dd93611) never overrun
+		 * the unmappable window or stall in Device-nGnRnE stores.
+		 */
+		uint32_t cur = pa + off;
 		uint32_t chunk = MIN(n - off, IO_CHUNK);
-		vm_offset_t va;
+		uint32_t page_off = cur & 0x3fffu;
+		uint32_t map_pa = cur - page_off;
+		uint32_t map_len = (page_off + chunk + 0x3fffu) & ~0x3fffu;
+		vm_offset_t map_va;
 
-		printf("SWEET MODEM: zero window %08x+%x\n", pa + off, chunk);
-		va = ml_io_map_unmappable(pa + off, chunk, VM_WIMG_IO);
-		if (va == 0) {
+		map_va = ml_io_map_unmappable(map_pa, map_len, VM_WIMG_WCOMB);
+		if (map_va == 0) {
 			return ENOMEM;
 		}
-		printf("SWEET MODEM: zero mapped va %08x\n", (uint32_t)va);
-		io_zero(va, chunk);
-		printf("SWEET MODEM: zero done\n");
-		ml_io_unmap(trunc_page(va),
-		    round_page(va - trunc_page(va) + chunk));
+		io_zero(map_va + page_off, chunk);
+		ml_io_unmap(map_va, map_len);
 		off += chunk;
 	}
 	return 0;
@@ -316,7 +321,7 @@ static void
 modem_announce(const char *what)
 {
 	printf("SWEET MODEM: about to %s\n", what);
-	modem_wait(2000);
+	modem_wait(50);
 }
 
 /*

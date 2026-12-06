@@ -98,7 +98,7 @@ KPRINTF_MUTE="${KPRINTF_MUTE:-0}"
 if [ "$KPRINTF_MUTE" = 1 ]; then
 	DISPLAY_ARGS="disable_kprintf_output=1 sweetfb_stayon=1 sweetfb_hz=60"
 else
-	DISPLAY_ARGS="disable_kprintf_output=0"
+	DISPLAY_ARGS=""
 fi
 # PANEL_NOCONSOLE=1 stops drawing the kernel console over the GUI from the
 # first AppleCLCD swap on (patch 0067). disable_kprintf_output would be the
@@ -111,7 +111,7 @@ PANEL_NOCONSOLE="${PANEL_NOCONSOLE:-0}"
 [ "$PANEL_NOCONSOLE" = 1 ] && DISPLAY_ARGS="$DISPLAY_ARGS sweetfb_noconsole=1"
 SERIAL_NUM=$([ "$BOARD_LC" = "lavender" ] && echo 1 || echo 3)
 BATTERY_ARG=$([ "$BOARD_LC" = "lavender" ] && echo "${SWEETBATTERY:-1}" || echo 0)
-CMDLINE="debug=0x14e serial=$SERIAL_NUM $DISPLAY_ARGS ${KPRINTF_SPAM}sweetfb_native=1 sweetcpufreq=0 sweetbattery=$BATTERY_ARG rd=$ROOTDEV -v keepsyms=1 $BOARD_LC $EXTRA_CMDLINE"
+CMDLINE="debug=0x14e serial=$SERIAL_NUM${DISPLAY_ARGS:+ $DISPLAY_ARGS} ${KPRINTF_SPAM}sweetfb_native=1 sweetcpufreq=0 sweetbattery=$BATTERY_ARG rd=$ROOTDEV -v keepsyms=1 $BOARD_LC $EXTRA_CMDLINE"
 
 # Ensure a minimal ramdisk.bin is always present
 if command -v cpio >/dev/null 2>&1; then

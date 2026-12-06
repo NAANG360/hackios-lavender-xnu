@@ -513,17 +513,17 @@ jobs:
           SWEETMODEM_STEP="${{ inputs.sweetmodem_step }}"
           LAVAUD_STEP="${{ inputs.lavaud_step }}"
           if [ -n "$SWEETWLAN_STEP" ] && [ "$SWEETWLAN_STEP" != "0" ]; then
-            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetwlan=$SWEETWLAN_STEP sweetwlandelay=6"
+            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetwlan=$SWEETWLAN_STEP sweetwlandelay=4"
           fi
           if [ -n "$SWEETMODEM_STEP" ] && [ "$SWEETMODEM_STEP" != "0" ]; then
-            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetmodem=$SWEETMODEM_STEP sweetmodemdelay=55"
+            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetmodem=$SWEETMODEM_STEP sweetmodemdelay=22"
           fi
           if [ -n "$LAVAUD_STEP" ] && [ "$LAVAUD_STEP" != "0" ]; then
-            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS lavaud=$LAVAUD_STEP lavauddelay=25 lavaudforce=1 lavaudcopy=1"
+            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS lavaud=$LAVAUD_STEP lavauddelay=12 lavaudforce=1 lavaudcopy=1"
           fi
-          # Preferred image: visible verbose boot text over the existing Apple
-          # boot mark, with the persistent log ring (without cs_debug=2 log spam).
-          build_image iosboot.img "sweetlog=1 $WIFI_DIAG_ARGS" "-enable_kprintf_spam" 0
+          # Preferred image: persistent log ring (sweetlog=1) without 115200-baud
+          # UART -enable_kprintf_spam stalls, keeping CMDLINE cleanly under 607 bytes.
+          build_image iosboot.img "sweetlog=1$WIFI_DIAG_ARGS" "" 0
           # Smaller/less noisy fallback for repeated boots.
           build_image iosboot-quiet.img "" "" 1
 
