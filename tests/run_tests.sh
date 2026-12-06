@@ -1017,7 +1017,7 @@ grep -q 'DIAG="sweetlog=1 cs_debug=2"' .github/workflows/xnu.yml
 # the shared cache and pid 1 dies with "no dyld cache" (NOTES 0029j/0029k).
 grep -Fq 'KPRINTF_MUTE="${KPRINTF_MUTE:-0}"' shim/build.sh
 grep -Fq 'DISPLAY_ARGS="disable_kprintf_output=1 sweetfb_stayon=1 sweetfb_hz=60"' shim/build.sh
-grep -Fq 'DISPLAY_ARGS="disable_kprintf_output=0"' shim/build.sh
+grep -Fq 'DISPLAY_ARGS=""' shim/build.sh
 grep -Fq 'KPRINTF_MUTE="$4"' .github/workflows/xnu.yml
 # The panel console is a separate switch from the mute: disable_kprintf_output
 # is inert in this kernel, so the only thing that really stops the console
@@ -1031,7 +1031,7 @@ grep -Fq -- '--require sweetfb_noconsole=1' .github/workflows/xnu.yml
 grep -Fq -- '--reject sweetfb_noconsole=1' .github/workflows/xnu.yml
 grep -Fq 'build_mode ""     ""     ""     1 "$NOCONSOLE"' .github/workflows/xnu.yml
 grep -Fq -- '--require disable_kprintf_output=1' .github/workflows/xnu.yml
-grep -Fq -- '--require disable_kprintf_output=0' .github/workflows/xnu.yml
+grep -Fq -- '--reject disable_kprintf_output=1' .github/workflows/xnu.yml
 grep -Fq -- "--reject 'ignition_level='" .github/workflows/xnu.yml
 grep -Fq 'build_mode "-log" "$DIAG" "$SPAM" 0' .github/workflows/xnu.yml
 grep -Fq 'build_mode ""     ""     ""     1' .github/workflows/xnu.yml

@@ -1060,7 +1060,7 @@ jobs:
             # the ring, so it keeps today's command line exactly.
             echo "verifying the log image still prints everything"
             python3 tools/payload_cmdline.py --image images/shim-boot-log.img \
-              --require disable_kprintf_output=0 \
+              --reject disable_kprintf_output=1 \
               --reject sweetfb_stayon=1 --reject sweetfb_hz=60
           fi
 
