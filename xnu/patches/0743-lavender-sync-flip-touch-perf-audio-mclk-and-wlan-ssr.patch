@@ -242,7 +242,7 @@ diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
 diff --git a/bsd/dev/santoni_touch.c b/bsd/dev/santoni_touch.c
 --- a/bsd/dev/santoni_touch.c
 +++ b/bsd/dev/santoni_touch.c
-@@ -183,7 +183,7 @@
+@@ -183,6 +183,6 @@
   */
  static uint64_t touch_abs_per_us;
 -static uint32_t touch_half_bit_us = TOUCH_I2C_DELAY_US;
@@ -250,7 +250,7 @@ diff --git a/bsd/dev/santoni_touch.c b/bsd/dev/santoni_touch.c
  /* 0231: microseconds spent waiting for released lines to rise (pull-up) */
  static uint32_t touch_rise_us, touch_rise_n;
 
-@@ -1165,13 +1165,13 @@
+@@ -1165,12 +1165,12 @@
  	unsigned contacts = 0;
  	unsigned top_slot = 0;          /* 0231: highest active slot (1-based), 0 = none */
 -	uint32_t idle_ms = 25;
