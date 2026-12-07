@@ -155,6 +155,7 @@ public:
 	IOMemoryMap  *fMap;
 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
 	IOLock       *fLock;            /* swaps and client list */
+	IOLock       *fPresentLock;     /* 0743: serializes sync swap() and vsyncFired() present */
 	OSArray      *fClients;
 	uint32_t      fSwapID;
 	bool          fConsolePaused;
@@ -335,11 +336,12 @@ AppleCLCD::start(IOService *provider)
 	fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
 	fLock = IOLockAlloc();
+	fPresentLock = IOLockAlloc();
 	fClients = OSArray::withCapacity(4);
 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
 	fWorkLoop = IOWorkLoop::workLoop();
-	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+	if (fLock == NULL || fPresentLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
 		IOLog("SWEET FB: setup failed\n");
 		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
 		OSSafeReleaseNULL(fWorkLoop);
@@ -699,7 +701,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		fb->flipBack();
 	}
 	if (rec != NULL) {
+		IOLockLock(fb->fPresentLock);
 		fb->present(rec);
+		IOLockUnlock(fb->fPresentLock);
 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
 		if (fb->fVig0 != NULL) {
 			IOLockLock(fb->fLock);
@@ -782,14 +786,36 @@ AppleCLCD::swap(const uint8_t *rec)
 			sweet_hold(held[i], true);
 		}
 	}
-	IOLockLock(fLock);
-	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
-	fDirty = true;
-	SweetSurface *dropped[4];
-	memcpy(dropped, fPendHold, sizeof(dropped));      /* replaced before shown */
-	memcpy(fPendHold, held, sizeof(held));
-	IOLockUnlock(fLock);
-	sweet_hold_set(dropped, false);
+	/*
+	 * 0743: Present single-surface MDP5 swaps synchronously inside swap() so
+	 * backboardd cannot overwrite Surface 2 before flipFrom() finishes copying
+	 * it into fFlip[back] (eliminates horizontal vsync/tear glitches).
+	 */
+	bool presentedSync = false;
+	if (fVig0 != NULL && fFlip[0] != NULL && !fPowerOff) {
+		IOLockLock(fPresentLock);
+		presentedSync = directPresent(rec);
+		IOLockUnlock(fPresentLock);
+	}
+	if (presentedSync) {
+		SweetSurface *dropped[4];
+		IOLockLock(fLock);
+		fDirty = false;
+		memcpy(dropped, fPendHold, sizeof(dropped));
+		bzero(fPendHold, sizeof(fPendHold));
+		IOLockUnlock(fLock);
+		sweet_hold_set(dropped, false);
+		sweet_hold_set(held, false);
+	} else {
+		IOLockLock(fLock);
+		memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+		fDirty = true;
+		SweetSurface *dropped[4];
+		memcpy(dropped, fPendHold, sizeof(dropped));      /* replaced before shown */
+		memcpy(fPendHold, held, sizeof(held));
+		IOLockUnlock(fLock);
+		sweet_hold_set(dropped, false);
+	}
 	if (!sweet_fb_swap_log_ready) {
 		uint32_t logn = 16;
 		PE_parse_boot_argn("sweetfblog", &logn, sizeof(logn));

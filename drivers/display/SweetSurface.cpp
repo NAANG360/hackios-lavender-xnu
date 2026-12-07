@@ -98,7 +98,7 @@ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
 
 /* topaz scanout: at most 6 contiguous 16 MiB surfaces */
 #define SWEET_SCANOUT_SLOT      (16u << 20)
-#define SWEET_SCANOUT_SLOTS     2
+#define SWEET_SCANOUT_SLOTS     4
 static uint32_t sweet_scanout_used;             /* bit per slot, sweet_surface_lock */
 static uint32_t sweet_scanout_w[2], sweet_scanout_h[2];
 static int      sweet_scanout_enabled = -1;

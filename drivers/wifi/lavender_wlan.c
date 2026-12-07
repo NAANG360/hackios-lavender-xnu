@@ -1448,17 +1448,21 @@ wlan_tftp_oack(struct tftp_sess *s)
 	wlan_tftp_key(t_pkt, &n, "blksize");
 	wlan_tftp_u32(t_pkt, &n, s->blk);
 	t_pkt[n++] = 0;
-	wlan_tftp_key(t_pkt, &n, "timeoutms");
-	wlan_tftp_u32(t_pkt, &n, s->has_timeout ? s->timeout : 1000);
-	t_pkt[n++] = 0;
+	if (s->has_timeout) {
+		wlan_tftp_key(t_pkt, &n, "timeoutms");
+		wlan_tftp_u32(t_pkt, &n, s->timeout);
+		t_pkt[n++] = 0;
+	}
 	if (s->has_tsize) {
 		wlan_tftp_key(t_pkt, &n, "tsize");
 		wlan_tftp_u32(t_pkt, &n, s->write ? 0 : s->size);
 		t_pkt[n++] = 0;
 	}
-	wlan_tftp_key(t_pkt, &n, "wsize");
-	wlan_tftp_u32(t_pkt, &n, s->has_wsize ? s->wsize : 1);
-	t_pkt[n++] = 0;
+	if (s->has_wsize) {
+		wlan_tftp_key(t_pkt, &n, "wsize");
+		wlan_tftp_u32(t_pkt, &n, s->wsize);
+		t_pkt[n++] = 0;
+	}
 	if (s->has_rsize && s->rsize != 0) {
 		wlan_tftp_key(t_pkt, &n, "rsize");
 		wlan_tftp_u32(t_pkt, &n, s->rsize);
@@ -6960,6 +6964,18 @@ lavender_wlan_after_modem(void)
 					for (i2 = 0; ; i2++) {
 						g_ms = i2;
 						if (sk != NULL && (*sk & 1u) != 0) {
+							uint32_t rsz = 0;
+							const uint8_t *rstr = (const uint8_t *)wlan_f2_item(part, 421, &rsz);
+							if (rstr != NULL && rsz > 0) {
+								char rbuf[129];
+								uint32_t rn = rsz < 128 ? rsz : 128;
+								for (uint32_t ri = 0; ri < rn; ri++) {
+									uint8_t c = rstr[ri];
+									rbuf[ri] = (c >= 0x20 && c < 0x7f) ? (char)c : ' ';
+								}
+								rbuf[rn] = 0;
+								printf("SWEET WLAN: SSR reason (item 421, %u B): %s\n", rsz, rbuf);
+							}
 							printf("SWEET WLAN: SSR FATAL (slave-kernel %08x), dropping en0\n",
 							    *sk);
 							lavender_wifi_radio_ready = false;

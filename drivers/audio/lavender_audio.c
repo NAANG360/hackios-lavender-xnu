@@ -322,6 +322,8 @@ struct smp2p_entry {
 #define AFE_PARAM_ID_I2S_CONFIG        0x0001020Du
 #define AFE_MODULE_CLOCK_SET           0x0001028Fu
 #define AFE_PARAM_ID_CLOCK_SET         0x00010290u
+#define AFE_PARAM_ID_INT_DIG_CDC_CLK   0x00010239u
+#define AFE_CLK_INT_MCLK_0             0x00000305u
 /*
  * 0741: 1:1 Linux sdm660-xiaomi-lavender-common.dtsi + q6afe.h:
  *   Playback: LPI_MI2S_RX_0 = INT0_MI2S_RX (0x102e), IBIT clk 0x10f
@@ -2561,6 +2563,63 @@ audio_afe_port(void)
 		return;
 	}
 	audio_announce("AFE INT0_MI2S_RX (0x102e) clock, I2S config and start");
+
+	/*
+	 * 0743: 1:1 Linux sdm660-internal.c + q6afe.c: enable the internal
+	 * digital codec core clock (9.6 MHz, DIGT_CDC_ROOT=5) and INT_MCLK_0
+	 * (0x305) via AFE_PORT_CMD_SET_PARAM_V2 on port INT0_MI2S_RX (0x102e)
+	 * before starting the I2S bit clock.
+	 */
+	{
+		struct {
+			uint16_t port_id, payload_size;
+			uint32_t mem[3];
+			uint32_t module, param;
+			uint16_t size, reserved;
+			uint32_t minor_ver, clk_val, clk_root, pad;
+		} __attribute__((packed)) dclk;
+		memset(&dclk, 0, sizeof(dclk));
+		dclk.port_id = AFE_PORT_INT0_MI2S_RX;
+		dclk.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
+		dclk.param = AFE_PARAM_ID_INT_DIG_CDC_CLK;
+		dclk.size = 16;
+		dclk.payload_size = 12 + 16;
+		dclk.minor_ver = 1;
+		dclk.clk_val = 9600000;
+		dclk.clk_root = 5; /* Q6AFE_LPASS_DIGITAL_ROOT_CDC_ROOT_CLK */
+		(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_SET_PARAM_V2,
+		    &dclk, sizeof(dclk), 40);
+		for (ms = 0; ms < 200; ms += 10) {
+			while (glink_rx_one()) {}
+			audio_wait(10);
+		}
+		struct {
+			uint16_t port_id, payload_size;
+			uint32_t mem[3];
+			uint32_t module, param;
+			uint16_t size, reserved;
+			struct afe_clock_set clk;
+		} __attribute__((packed)) mclk;
+		memset(&mclk, 0, sizeof(mclk));
+		mclk.port_id = AFE_PORT_INT0_MI2S_RX;
+		mclk.module = AFE_MODULE_CLOCK_SET;
+		mclk.param = AFE_PARAM_ID_CLOCK_SET;
+		mclk.size = sizeof(mclk.clk);
+		mclk.payload_size = 12 + sizeof(mclk.clk);
+		mclk.clk.version = 1;
+		mclk.clk.id = AFE_CLK_INT_MCLK_0;
+		mclk.clk.hz = 9600000;
+		mclk.clk.attribute = 4; /* INVERT_COUPLE_NO */
+		mclk.clk.root = 0;
+		mclk.clk.enable = 1;
+		(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_SET_PARAM_V2,
+		    &mclk, sizeof(mclk), 41);
+		for (ms = 0; ms < 200; ms += 10) {
+			while (glink_rx_one()) {}
+			audio_wait(10);
+		}
+		printf("SWEET AUDIO: AFE INT0_MI2S_RX dig_cdc_clk + INT_MCLK_0 sent\n");
+	}
 
 	/* The MI2S bit clock: 48 kHz * 16 bits * 2 channels = 1.536 MHz. */
 	memset(&clk_pkt, 0, sizeof(clk_pkt));

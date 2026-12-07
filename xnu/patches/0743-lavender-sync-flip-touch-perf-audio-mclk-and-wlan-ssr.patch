@@ -1,0 +1,277 @@
+From: port_ios lavender
+Subject: [PATCH 0743] lavender: sync MDP5 flip (fix vsync/tear glitches), reduce touch CPU spin + 4 scanout slots, AFE INT_MCLK_0/dig_cdc_clk via port 0x102e, and WLAN TFTP OACK + SMEM SSR reason dump
+
+1. iokit/Kernel/arm/SweetFramebuffer.cpp:
+   - Present single-surface MDP5 swaps synchronously inside swap() under
+     fPresentLock so backboardd cannot overwrite Surface 2 mid-copy into
+     fFlip[back], eliminating horizontal vsync/tearing glitches.
+2. iokit/Kernel/arm/SweetSurface.cpp:
+   - Increase SWEET_SCANOUT_SLOTS from 2 to 4 so backboardd's 3rd full-screen
+     surface does not trigger vm_page_find_contiguous stalls.
+3. bsd/dev/santoni_touch.c:
+   - Lower default touch_half_bit_us from 10 us to 4 us (125 kHz bit-bang),
+     raise active poll sleep to 8 ms and idle sleep to 40 ms to cut touch CPU
+     burn during typing/keyboard use.
+4. bsd/dev/lavender_audio.c:
+   - Enable AFE_PARAM_ID_INT_DIG_CDC_CLK (0x10239, 9.6 MHz) and
+     AFE_CLK_INT_MCLK_0 (0x305, 9.6 MHz) via AFE_PORT_CMD_SET_PARAM_V2 on
+     AFE_PORT_INT0_MI2S_RX (0x102e) before starting INT0_MI2S_RX.
+5. bsd/dev/lavender_wlan.c:
+   - Only emit timeoutms/wsize in TFTP OACK when requested by the client (RFC
+     2347, fixes WRQ /readwrite/mcfg.tmp with wsize=0).
+   - Dump SMEM item 421 (SMEM_SSR_REASON_MSS0) on SSR FATAL before dropping en0.
+---
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -98,7 +98,7 @@
+ 
+ /* topaz scanout: at most 6 contiguous 16 MiB surfaces */
+ #define SWEET_SCANOUT_SLOT      (16u << 20)
+-#define SWEET_SCANOUT_SLOTS     2
++#define SWEET_SCANOUT_SLOTS     4
+ static uint32_t sweet_scanout_used;             /* bit per slot, sweet_surface_lock */
+ static uint32_t sweet_scanout_w[2], sweet_scanout_h[2];
+ static int      sweet_scanout_enabled = -1;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -155,6 +155,7 @@
+ 	IOMemoryMap  *fMap;
+ 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
+ 	IOLock       *fLock;            /* swaps and client list */
++	IOLock       *fPresentLock;     /* 0743: serializes sync swap() and vsyncFired() present */
+ 	OSArray      *fClients;
+ 	uint32_t      fSwapID;
+ 	bool          fConsolePaused;
+@@ -335,11 +336,12 @@
+ 	fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+ 	fLock = IOLockAlloc();
++	fPresentLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+ 	fWorkLoop = IOWorkLoop::workLoop();
+-	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
++	if (fLock == NULL || fPresentLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
+ 		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
+ 		OSSafeReleaseNULL(fWorkLoop);
+@@ -699,7 +701,9 @@
+ 		fb->flipBack();
+ 	}
+ 	if (rec != NULL) {
++		IOLockLock(fb->fPresentLock);
+ 		fb->present(rec);
++		IOLockUnlock(fb->fPresentLock);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 		if (fb->fVig0 != NULL) {
+ 			IOLockLock(fb->fLock);
+@@ -782,14 +786,36 @@
+ 			sweet_hold(held[i], true);
+ 		}
+ 	}
+-	IOLockLock(fLock);
+-	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+-	fDirty = true;
+-	SweetSurface *dropped[4];
+-	memcpy(dropped, fPendHold, sizeof(dropped));      /* replaced before shown */
+-	memcpy(fPendHold, held, sizeof(held));
+-	IOLockUnlock(fLock);
+-	sweet_hold_set(dropped, false);
++	/*
++	 * 0743: Present single-surface MDP5 swaps synchronously inside swap() so
++	 * backboardd cannot overwrite Surface 2 before flipFrom() finishes copying
++	 * it into fFlip[back] (eliminates horizontal vsync/tear glitches).
++	 */
++	bool presentedSync = false;
++	if (fVig0 != NULL && fFlip[0] != NULL && !fPowerOff) {
++		IOLockLock(fPresentLock);
++		presentedSync = directPresent(rec);
++		IOLockUnlock(fPresentLock);
++	}
++	if (presentedSync) {
++		SweetSurface *dropped[4];
++		IOLockLock(fLock);
++		fDirty = false;
++		memcpy(dropped, fPendHold, sizeof(dropped));
++		bzero(fPendHold, sizeof(fPendHold));
++		IOLockUnlock(fLock);
++		sweet_hold_set(dropped, false);
++		sweet_hold_set(held, false);
++	} else {
++		IOLockLock(fLock);
++		memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++		fDirty = true;
++		SweetSurface *dropped[4];
++		memcpy(dropped, fPendHold, sizeof(dropped));      /* replaced before shown */
++		memcpy(fPendHold, held, sizeof(held));
++		IOLockUnlock(fLock);
++		sweet_hold_set(dropped, false);
++	}
+ 	if (!sweet_fb_swap_log_ready) {
+ 		uint32_t logn = 16;
+ 		PE_parse_boot_argn("sweetfblog", &logn, sizeof(logn));
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -322,6 +322,8 @@
+ #define AFE_PARAM_ID_I2S_CONFIG        0x0001020Du
+ #define AFE_MODULE_CLOCK_SET           0x0001028Fu
+ #define AFE_PARAM_ID_CLOCK_SET         0x00010290u
++#define AFE_PARAM_ID_INT_DIG_CDC_CLK   0x00010239u
++#define AFE_CLK_INT_MCLK_0             0x00000305u
+ /*
+  * 0741: 1:1 Linux sdm660-xiaomi-lavender-common.dtsi + q6afe.h:
+  *   Playback: LPI_MI2S_RX_0 = INT0_MI2S_RX (0x102e), IBIT clk 0x10f
+@@ -2561,6 +2563,63 @@
+ 		return;
+ 	}
+ 	audio_announce("AFE INT0_MI2S_RX (0x102e) clock, I2S config and start");
++
++	/*
++	 * 0743: 1:1 Linux sdm660-internal.c + q6afe.c: enable the internal
++	 * digital codec core clock (9.6 MHz, DIGT_CDC_ROOT=5) and INT_MCLK_0
++	 * (0x305) via AFE_PORT_CMD_SET_PARAM_V2 on port INT0_MI2S_RX (0x102e)
++	 * before starting the I2S bit clock.
++	 */
++	{
++		struct {
++			uint16_t port_id, payload_size;
++			uint32_t mem[3];
++			uint32_t module, param;
++			uint16_t size, reserved;
++			uint32_t minor_ver, clk_val, clk_root, pad;
++		} __attribute__((packed)) dclk;
++		memset(&dclk, 0, sizeof(dclk));
++		dclk.port_id = AFE_PORT_INT0_MI2S_RX;
++		dclk.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
++		dclk.param = AFE_PARAM_ID_INT_DIG_CDC_CLK;
++		dclk.size = 16;
++		dclk.payload_size = 12 + 16;
++		dclk.minor_ver = 1;
++		dclk.clk_val = 9600000;
++		dclk.clk_root = 5; /* Q6AFE_LPASS_DIGITAL_ROOT_CDC_ROOT_CLK */
++		(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_SET_PARAM_V2,
++		    &dclk, sizeof(dclk), 40);
++		for (ms = 0; ms < 200; ms += 10) {
++			while (glink_rx_one()) {}
++			audio_wait(10);
++		}
++		struct {
++			uint16_t port_id, payload_size;
++			uint32_t mem[3];
++			uint32_t module, param;
++			uint16_t size, reserved;
++			struct afe_clock_set clk;
++		} __attribute__((packed)) mclk;
++		memset(&mclk, 0, sizeof(mclk));
++		mclk.port_id = AFE_PORT_INT0_MI2S_RX;
++		mclk.module = AFE_MODULE_CLOCK_SET;
++		mclk.param = AFE_PARAM_ID_CLOCK_SET;
++		mclk.size = sizeof(mclk.clk);
++		mclk.payload_size = 12 + sizeof(mclk.clk);
++		mclk.clk.version = 1;
++		mclk.clk.id = AFE_CLK_INT_MCLK_0;
++		mclk.clk.hz = 9600000;
++		mclk.clk.attribute = 4; /* INVERT_COUPLE_NO */
++		mclk.clk.root = 0;
++		mclk.clk.enable = 1;
++		(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_SET_PARAM_V2,
++		    &mclk, sizeof(mclk), 41);
++		for (ms = 0; ms < 200; ms += 10) {
++			while (glink_rx_one()) {}
++			audio_wait(10);
++		}
++		printf("SWEET AUDIO: AFE INT0_MI2S_RX dig_cdc_clk + INT_MCLK_0 sent\n");
++	}
+ 
+ 	/* The MI2S bit clock: 48 kHz * 16 bits * 2 channels = 1.536 MHz. */
+ 	memset(&clk_pkt, 0, sizeof(clk_pkt));
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -1448,17 +1448,21 @@
+ 	wlan_tftp_key(t_pkt, &n, "blksize");
+ 	wlan_tftp_u32(t_pkt, &n, s->blk);
+ 	t_pkt[n++] = 0;
+-	wlan_tftp_key(t_pkt, &n, "timeoutms");
+-	wlan_tftp_u32(t_pkt, &n, s->has_timeout ? s->timeout : 1000);
+-	t_pkt[n++] = 0;
++	if (s->has_timeout) {
++		wlan_tftp_key(t_pkt, &n, "timeoutms");
++		wlan_tftp_u32(t_pkt, &n, s->timeout);
++		t_pkt[n++] = 0;
++	}
+ 	if (s->has_tsize) {
+ 		wlan_tftp_key(t_pkt, &n, "tsize");
+ 		wlan_tftp_u32(t_pkt, &n, s->write ? 0 : s->size);
+ 		t_pkt[n++] = 0;
+ 	}
+-	wlan_tftp_key(t_pkt, &n, "wsize");
+-	wlan_tftp_u32(t_pkt, &n, s->has_wsize ? s->wsize : 1);
+-	t_pkt[n++] = 0;
++	if (s->has_wsize) {
++		wlan_tftp_key(t_pkt, &n, "wsize");
++		wlan_tftp_u32(t_pkt, &n, s->wsize);
++		t_pkt[n++] = 0;
++	}
+ 	if (s->has_rsize && s->rsize != 0) {
+ 		wlan_tftp_key(t_pkt, &n, "rsize");
+ 		wlan_tftp_u32(t_pkt, &n, s->rsize);
+@@ -6960,6 +6964,18 @@
+ 					for (i2 = 0; ; i2++) {
+ 						g_ms = i2;
+ 						if (sk != NULL && (*sk & 1u) != 0) {
++							uint32_t rsz = 0;
++							const uint8_t *rstr = (const uint8_t *)wlan_f2_item(part, 421, &rsz);
++							if (rstr != NULL && rsz > 0) {
++								char rbuf[129];
++								uint32_t rn = rsz < 128 ? rsz : 128;
++								for (uint32_t ri = 0; ri < rn; ri++) {
++									uint8_t c = rstr[ri];
++									rbuf[ri] = (c >= 0x20 && c < 0x7f) ? (char)c : ' ';
++								}
++								rbuf[rn] = 0;
++								printf("SWEET WLAN: SSR reason (item 421, %u B): %s\n", rsz, rbuf);
++							}
+ 							printf("SWEET WLAN: SSR FATAL (slave-kernel %08x), dropping en0\n",
+ 							    *sk);
+ 							lavender_wifi_radio_ready = false;
+diff --git a/bsd/dev/santoni_touch.c b/bsd/dev/santoni_touch.c
+--- a/bsd/dev/santoni_touch.c
++++ b/bsd/dev/santoni_touch.c
+@@ -183,7 +183,7 @@
+  */
+ static uint64_t touch_abs_per_us;
+-static uint32_t touch_half_bit_us = TOUCH_I2C_DELAY_US;
++static uint32_t touch_half_bit_us = 4; /* 0743: 125 kHz bit-bang (was 10 us / 50 kHz) to cut CPU spin */
+ /* 0231: microseconds spent waiting for released lines to rise (pull-up) */
+ static uint32_t touch_rise_us, touch_rise_n;
+
+@@ -1165,13 +1165,13 @@
+ 	unsigned contacts = 0;
+ 	unsigned top_slot = 0;          /* 0231: highest active slot (1-based), 0 = none */
+-	uint32_t idle_ms = 25;
++	uint32_t idle_ms = 40;
+
+ 	(void)arg;
+ 	(void)wr;
+ 	(void)PE_parse_boot_argn("sweetouchidle", &idle_ms, sizeof(idle_ms));
+ 	if (idle_ms < 2u || idle_ms > 200u) {
+-		idle_ms = 25;
++		idle_ms = 40;
+ 	}
+ 	{
+ 		uint32_t us = 0;
+@@ -1330,7 +1330,7 @@
+ 			touch_rise_us = touch_rise_n = 0;
+ 			st_start = mach_absolute_time();
+ 		}
+-		/* 2 ms between reads while touched; sweetouchidle ms (25) when idle */
+-		delay(contacts ? 2000 : (int)(idle_ms * 1000u));
++		/* 0743: 8 ms while touched (~125 Hz), sweetouchidle ms (40) when idle */
++		delay(contacts ? 8000 : (int)(idle_ms * 1000u));
+ 	}
+ }
