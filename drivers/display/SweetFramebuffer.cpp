@@ -357,10 +357,12 @@ AppleCLCD::start(IOService *provider)
 	 * panel and 0067 mutes it at the first swap).
 	 */
 	int quiet = 0;
-	if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet == 1) {
+	if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet >= 1) {
 		sweet_draw_apple_logo(fPixels, fWidth, fHeight, fRowBytes);
-		sweet_console_muted = 1;
-		IOLog("SWEET FB: boot mark drawn, console muted until iOS presents\n");
+		if (quiet == 1) {
+			sweet_console_muted = 1;
+		}
+		IOLog("SWEET FB: boot mark drawn (noconsole=%d)\n", quiet);
 	}
 #if !defined(ARM64_BOARD_CONFIG_SANTONI) && !defined(ARM64_BOARD_CONFIG_LAVENDER)
 	fVig0 = (volatile uint32_t *)ml_io_map(0x05e05000, 0x1000);
@@ -398,10 +400,10 @@ AppleCLCD::start(IOService *provider)
 	}
 #elif defined(ARM64_BOARD_CONFIG_LAVENDER)
 	/*
-	 * 0741: Publish AppleARMBacklight for PM660L WLED4 hardware brightness control
-	 * (enabled by default; pass sweetbl=0 to disable).
+	 * 0742: Keep AppleARMBacklight opt-in (sweetbl=1) on lavender, matching topaz:
+	 * CoreBrightness digital dimming drops UI FPS and triggers early display-off.
 	 */
-	uint32_t blOn = 1;
+	uint32_t blOn = 0;
 	(void)PE_parse_boot_argn("sweetbl", &blOn, sizeof(blOn));
 	if (blOn) {
 		fBlLock = IOLockAlloc();

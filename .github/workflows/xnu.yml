@@ -516,10 +516,10 @@ jobs:
             WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetwlan=$SWEETWLAN_STEP sweetwlandelay=4"
           fi
           if [ -n "$SWEETMODEM_STEP" ] && [ "$SWEETMODEM_STEP" != "0" ]; then
-            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetmodem=$SWEETMODEM_STEP sweetmodemdelay=22"
+            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetmodem=$SWEETMODEM_STEP sweetmodemdelay=45"
           fi
           if [ -n "$LAVAUD_STEP" ] && [ "$LAVAUD_STEP" != "0" ]; then
-            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS lavaud=$LAVAUD_STEP lavauddelay=12 lavaudforce=1 lavaudcopy=1"
+            WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS lavaud=$LAVAUD_STEP lavauddelay=25 lavaudforce=1 lavaudcopy=1"
           fi
           # Preferred image: persistent log ring (sweetlog=1) without 115200-baud
           # UART -enable_kprintf_spam stalls, keeping CMDLINE cleanly under 607 bytes.

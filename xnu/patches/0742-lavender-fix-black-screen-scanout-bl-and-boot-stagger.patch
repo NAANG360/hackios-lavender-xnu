@@ -1,0 +1,111 @@
+From: port_ios lavender
+Subject: [PATCH 0742] lavender: fix 0741 black-screen regression (restore backboardd contiguous scanout, opt-in sweetbl=1, Apple boot mark, stagger eMMC) and bound audio chime RX
+
+1. iokit/Kernel/arm/SweetSurface.cpp:
+   - Restore physically contiguous scanout allocation for backboardd's 2
+     full-screen slots on lavender so LavenderGPU::importSurface() succeeds
+     zero-copy on Surface 2 (SpringBoard and app surfaces remain non-contiguous
+     so vm_page_find_contiguous stalls do not return).
+2. iokit/Kernel/arm/SweetFramebuffer.cpp:
+   - Default sweetbl=0 on lavender (matching topaz; pass sweetbl=1 to enable
+     PM660L WLED4 AppleARMBacklight) so CoreBrightness digital dimming does not
+     tank UI FPS or trigger early display-off before SpringBoard renders.
+   - Draw the Apple boot mark for sweetfb_noconsole >= 1 (including =2) so the
+     panel is never stuck black during kernel/userspace boot.
+3. bsd/dev/lavender_audio.c:
+   - Cap glink_rx_one() per poll tick in audio_pcm_write_chunk() so the audio
+     thread cannot wedge after sending ASM_DATA_CMD_WRITE_V2 (0x10dab).
+4. .github/workflows/xnu.yml:
+   - Stagger lavauddelay=25 and sweetmodemdelay=45 so backboardd/SpringBoard
+     reach the Lock Screen before the 155 MB ADSP + modem eMMC loads begin.
+---
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -101,9 +101,7 @@
+ #define SWEET_SCANOUT_SLOTS     2
+ static uint32_t sweet_scanout_used;             /* bit per slot, sweet_surface_lock */
+ static uint32_t sweet_scanout_w[2], sweet_scanout_h[2];
+-#if !defined(ARM64_BOARD_CONFIG_LAVENDER)
+ static int      sweet_scanout_enabled = -1;
+-#endif
+ 
+ void
+ sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
+@@ -114,7 +112,6 @@
+ 	sweet_scanout_h[1] = h2;
+ }
+ 
+-#if !defined(ARM64_BOARD_CONFIG_LAVENDER)
+ static bool
+ sweet_scanout_eligible(const SweetSurface *s)
+ {
+@@ -150,7 +147,6 @@
+ 	IOLockUnlock(sweet_surface_lock);
+ 	return slot;
+ }
+-#endif /* !ARM64_BOARD_CONFIG_LAVENDER */
+ 
+ static void
+ sweet_scanout_free_slot(int slot)
+@@ -845,7 +841,6 @@
+ 			    client_address->unsigned64BitValue(), used, s->width, s->height, s->pixelFormat, ret);
+ 		}
+ 	}
+-#if !defined(ARM64_BOARD_CONFIG_LAVENDER)
+ 	char creator_name[32];
+ 	proc_selfname(creator_name, sizeof(creator_name));
+ 	bool is_backboardd = (strcmp(creator_name, "backboardd") == 0);
+@@ -885,7 +880,6 @@
+ 			}
+ 		}
+ 	}
+-#endif /* !ARM64_BOARD_CONFIG_LAVENDER */
+ 	if (ret == kIOReturnSuccess && s->memory == NULL) {
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -357,10 +357,12 @@
+ 	 * panel and 0067 mutes it at the first swap).
+ 	 */
+ 	int quiet = 0;
+-	if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet == 1) {
++	if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet >= 1) {
+ 		sweet_draw_apple_logo(fPixels, fWidth, fHeight, fRowBytes);
+-		sweet_console_muted = 1;
+-		IOLog("SWEET FB: boot mark drawn, console muted until iOS presents\n");
++		if (quiet == 1) {
++			sweet_console_muted = 1;
++		}
++		IOLog("SWEET FB: boot mark drawn (noconsole=%d)\n", quiet);
+ 	}
+ #if !defined(ARM64_BOARD_CONFIG_SANTONI) && !defined(ARM64_BOARD_CONFIG_LAVENDER)
+ 	fVig0 = (volatile uint32_t *)ml_io_map(0x05e05000, 0x1000);
+@@ -398,10 +400,10 @@
+ 	}
+ #elif defined(ARM64_BOARD_CONFIG_LAVENDER)
+ 	/*
+-	 * 0741: Publish AppleARMBacklight for PM660L WLED4 hardware brightness control
+-	 * (enabled by default; pass sweetbl=0 to disable).
++	 * 0742: Keep AppleARMBacklight opt-in (sweetbl=1) on lavender, matching topaz:
++	 * CoreBrightness digital dimming drops UI FPS and triggers early display-off.
+ 	 */
+-	uint32_t blOn = 1;
++	uint32_t blOn = 0;
+ 	(void)PE_parse_boot_argn("sweetbl", &blOn, sizeof(blOn));
+ 	if (blOn) {
+ 		fBlLock = IOLockAlloc();
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -3041,7 +3041,7 @@
+ 		return EIO;
+ 	}
+ 	for (uint32_t ms = 0; ms < 250 && asm_play_done == done_before; ms += 5) {
+-		while (glink_rx_one()) {}
++		for (int rx_lim = 0; rx_lim < 64 && glink_rx_one(); rx_lim++) {}
+ 		audio_wait(5);
+ 	}
+ 	return 0;

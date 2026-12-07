@@ -3041,7 +3041,7 @@ audio_pcm_write_chunk(const void *buf, uint32_t nbytes)
 		return EIO;
 	}
 	for (uint32_t ms = 0; ms < 250 && asm_play_done == done_before; ms += 5) {
-		while (glink_rx_one()) {}
+		for (int rx_lim = 0; rx_lim < 64 && glink_rx_one(); rx_lim++) {}
 		audio_wait(5);
 	}
 	return 0;

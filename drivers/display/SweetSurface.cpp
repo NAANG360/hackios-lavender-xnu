@@ -101,9 +101,7 @@ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
 #define SWEET_SCANOUT_SLOTS     2
 static uint32_t sweet_scanout_used;             /* bit per slot, sweet_surface_lock */
 static uint32_t sweet_scanout_w[2], sweet_scanout_h[2];
-#if !defined(ARM64_BOARD_CONFIG_LAVENDER)
 static int      sweet_scanout_enabled = -1;
-#endif
 
 void
 sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
@@ -114,7 +112,6 @@ sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
 	sweet_scanout_h[1] = h2;
 }
 
-#if !defined(ARM64_BOARD_CONFIG_LAVENDER)
 static bool
 sweet_scanout_eligible(const SweetSurface *s)
 {
@@ -150,7 +147,6 @@ sweet_scanout_alloc_slot(void)
 	IOLockUnlock(sweet_surface_lock);
 	return slot;
 }
-#endif /* !ARM64_BOARD_CONFIG_LAVENDER */
 
 static void
 sweet_scanout_free_slot(int slot)
@@ -845,7 +841,6 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 			    client_address->unsigned64BitValue(), used, s->width, s->height, s->pixelFormat, ret);
 		}
 	}
-#if !defined(ARM64_BOARD_CONFIG_LAVENDER)
 	char creator_name[32];
 	proc_selfname(creator_name, sizeof(creator_name));
 	bool is_backboardd = (strcmp(creator_name, "backboardd") == 0);
@@ -885,7 +880,6 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 			}
 		}
 	}
-#endif /* !ARM64_BOARD_CONFIG_LAVENDER */
 	if (ret == kIOReturnSuccess && s->memory == NULL) {
 		IOBufferMemoryDescriptor *mem = NULL;
 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
