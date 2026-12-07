@@ -80,6 +80,8 @@ extern "C" int sweet_spmi_lavender_read(unsigned sid, unsigned addr, uint8_t *ou
 extern "C" int sweet_spmi_lavender_write(unsigned sid, unsigned addr, uint8_t val);
 #endif
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern "C" volatile uint32_t sweet_fb_ui_swaps;
+volatile uint32_t sweet_fb_ui_swaps = 0;
 
 #if defined(SWEET)
 #include <IOKit/IOService.h>
@@ -823,6 +825,7 @@ AppleCLCD::swap(const uint8_t *rec)
 		sweet_fb_swap_log_ready = true;
 	}
 	uint64_t n = ++sweet_fb_swap_count;
+	sweet_fb_ui_swaps = (uint32_t)n;
 	uint32_t ids[4] = {
 		get32(rec, 0x54), get32(rec, 0x58), get32(rec, 0x5c), get32(rec, 0x60)
 	};

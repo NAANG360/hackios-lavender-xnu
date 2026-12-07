@@ -1649,9 +1649,22 @@ lavender_modem_thread(__unused void *arg, __unused wait_result_t wr_)
 	if (delay_s > 300) {
 		delay_s = 300;
 	}
-	printf("SWEET MODEM: F1 step %u in %u s, clock mask %02x\n", step,
-	    delay_s, clk_mask);
+	printf("SWEET MODEM: F1 step %u in %u s, clock mask %02x (gated on UI swaps>=5)\n",
+	    step, delay_s, clk_mask);
 	modem_wait(delay_s * 1000);
+	{
+		extern volatile uint32_t sweet_fb_ui_swaps;
+		uint32_t waited_ms = 0;
+		while (sweet_fb_ui_swaps < 5 && waited_ms < 90000) {
+			modem_wait(500);
+			waited_ms += 500;
+		}
+		if (sweet_fb_ui_swaps >= 5) {
+			modem_wait(5000);
+		}
+		printf("SWEET MODEM: starting modem load (swaps=%u, extra_wait=%u ms)\n",
+		    sweet_fb_ui_swaps, waited_ms);
+	}
 
 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
 	rst = ml_io_map(MSS_RESTART_PA, MSS_RESTART_SIZE);

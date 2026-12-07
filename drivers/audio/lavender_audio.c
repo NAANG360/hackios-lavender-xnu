@@ -2593,27 +2593,20 @@ audio_afe_port(void)
 			while (glink_rx_one()) {}
 			audio_wait(10);
 		}
-		struct {
-			uint16_t port_id, payload_size;
-			uint32_t mem[3];
-			uint32_t module, param;
-			uint16_t size, reserved;
-			struct afe_clock_set clk;
-		} __attribute__((packed)) mclk;
-		memset(&mclk, 0, sizeof(mclk));
-		mclk.port_id = AFE_PORT_INT0_MI2S_RX;
-		mclk.module = AFE_MODULE_CLOCK_SET;
-		mclk.param = AFE_PARAM_ID_CLOCK_SET;
-		mclk.size = sizeof(mclk.clk);
-		mclk.payload_size = 12 + sizeof(mclk.clk);
-		mclk.clk.version = 1;
-		mclk.clk.id = AFE_CLK_INT_MCLK_0;
-		mclk.clk.hz = 9600000;
-		mclk.clk.attribute = 4; /* INVERT_COUPLE_NO */
-		mclk.clk.root = 0;
-		mclk.clk.enable = 1;
-		(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_SET_PARAM_V2,
-		    &mclk, sizeof(mclk), 41);
+		/* 0744: AFE_PARAM_ID_CLOCK_SET uses AFE_SVC_CMD_SET_PARAM (0x100f3), not PORT_V2 */
+		memset(&clk_pkt, 0, sizeof(clk_pkt));
+		clk_pkt.payload_size = 12 + sizeof(clk_pkt.clk);
+		clk_pkt.module = AFE_MODULE_CLOCK_SET;
+		clk_pkt.param = AFE_PARAM_ID_CLOCK_SET;
+		clk_pkt.size = sizeof(clk_pkt.clk);
+		clk_pkt.clk.version = 1;
+		clk_pkt.clk.id = AFE_CLK_INT_MCLK_0;
+		clk_pkt.clk.hz = 9600000;
+		clk_pkt.clk.attribute = 4; /* INVERT_COUPLE_NO */
+		clk_pkt.clk.root = 0;
+		clk_pkt.clk.enable = 1;
+		(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_SVC_CMD_SET_PARAM,
+		    &clk_pkt, sizeof(clk_pkt), 41);
 		for (ms = 0; ms < 200; ms += 10) {
 			while (glink_rx_one()) {}
 			audio_wait(10);
@@ -3571,9 +3564,22 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 	if (delay_s > 300) {
 		delay_s = 300;
 	}
-	printf("SWEET AUDIO: A0/A1 probe (lavaud=%u) in %u s\n", audio_step,
-	    delay_s);
+	printf("SWEET AUDIO: A0/A1 probe (lavaud=%u) in %u s (gated on UI swaps>=5)\n",
+	    audio_step, delay_s);
 	audio_wait(delay_s * 1000);
+	{
+		extern volatile uint32_t sweet_fb_ui_swaps;
+		uint32_t waited_ms = 0;
+		while (sweet_fb_ui_swaps < 5 && waited_ms < 90000) {
+			audio_wait(500);
+			waited_ms += 500;
+		}
+		if (sweet_fb_ui_swaps >= 5) {
+			audio_wait(2000);
+		}
+		printf("SWEET AUDIO: starting ADSP load (swaps=%u, extra_wait=%u ms)\n",
+		    sweet_fb_ui_swaps, waited_ms);
+	}
 
 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
 	if (gcc == 0) {

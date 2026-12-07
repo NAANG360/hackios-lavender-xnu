@@ -1,0 +1,171 @@
+From: NAANG360 <79069568+NAANG360@users.noreply.github.com>
+Subject: [PATCH 0744] lavender: gate ADSP/modem load until SpringBoard UI is up, dump global SMEM item 421 on SSR FATAL, and fix AFE INT_MCLK_0 opcode
+
+1. iokit/Kernel/arm/SweetFramebuffer.cpp:
+   - Export volatile uint32_t sweet_fb_ui_swaps updated on each AppleCLCD swap.
+2. bsd/dev/lavender_audio.c & bsd/dev/lavender_modem.c:
+   - After delay_s, wait up to 90 s for sweet_fb_ui_swaps >= 5 so ADSP (31 MB)
+     and modem (123 MB) firmware reads do not starve SpringBoard on eMMC during
+     boot (fixes the 165-second Apple logo stall).
+3. bsd/dev/lavender_audio.c:
+   - Send AFE_CLK_INT_MCLK_0 (0x305, 9.6 MHz) via AFE_SVC_CMD_SET_PARAM
+     (0x000100f3) instead of AFE_PORT_CMD_SET_PARAM_V2 (fixes ADSP_EBADPARAM).
+4. bsd/dev/lavender_wlan.c:
+   - Search the global SMEM v12 partition (0xfffe/0xfffe) as well as cached
+     entries for SMEM item 421 (SMEM_SSR_REASON_MSS0) on SSR FATAL.
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -80,6 +80,8 @@
+ extern "C" int sweet_spmi_lavender_write(unsigned sid, unsigned addr, uint8_t val);
+ #endif
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" volatile uint32_t sweet_fb_ui_swaps;
++volatile uint32_t sweet_fb_ui_swaps = 0;
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -823,6 +825,7 @@
+ 		sweet_fb_swap_log_ready = true;
+ 	}
+ 	uint64_t n = ++sweet_fb_swap_count;
++	sweet_fb_ui_swaps = (uint32_t)n;
+ 	uint32_t ids[4] = {
+ 		get32(rec, 0x54), get32(rec, 0x58), get32(rec, 0x5c), get32(rec, 0x60)
+ 	};
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -2593,27 +2593,20 @@
+ 			while (glink_rx_one()) {}
+ 			audio_wait(10);
+ 		}
+-		struct {
+-			uint16_t port_id, payload_size;
+-			uint32_t mem[3];
+-			uint32_t module, param;
+-			uint16_t size, reserved;
+-			struct afe_clock_set clk;
+-		} __attribute__((packed)) mclk;
+-		memset(&mclk, 0, sizeof(mclk));
+-		mclk.port_id = AFE_PORT_INT0_MI2S_RX;
+-		mclk.module = AFE_MODULE_CLOCK_SET;
+-		mclk.param = AFE_PARAM_ID_CLOCK_SET;
+-		mclk.size = sizeof(mclk.clk);
+-		mclk.payload_size = 12 + sizeof(mclk.clk);
+-		mclk.clk.version = 1;
+-		mclk.clk.id = AFE_CLK_INT_MCLK_0;
+-		mclk.clk.hz = 9600000;
+-		mclk.clk.attribute = 4; /* INVERT_COUPLE_NO */
+-		mclk.clk.root = 0;
+-		mclk.clk.enable = 1;
+-		(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_SET_PARAM_V2,
+-		    &mclk, sizeof(mclk), 41);
++		/* 0744: AFE_PARAM_ID_CLOCK_SET uses AFE_SVC_CMD_SET_PARAM (0x100f3), not PORT_V2 */
++		memset(&clk_pkt, 0, sizeof(clk_pkt));
++		clk_pkt.payload_size = 12 + sizeof(clk_pkt.clk);
++		clk_pkt.module = AFE_MODULE_CLOCK_SET;
++		clk_pkt.param = AFE_PARAM_ID_CLOCK_SET;
++		clk_pkt.size = sizeof(clk_pkt.clk);
++		clk_pkt.clk.version = 1;
++		clk_pkt.clk.id = AFE_CLK_INT_MCLK_0;
++		clk_pkt.clk.hz = 9600000;
++		clk_pkt.clk.attribute = 4; /* INVERT_COUPLE_NO */
++		clk_pkt.clk.root = 0;
++		clk_pkt.clk.enable = 1;
++		(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_SVC_CMD_SET_PARAM,
++		    &clk_pkt, sizeof(clk_pkt), 41);
+ 		for (ms = 0; ms < 200; ms += 10) {
+ 			while (glink_rx_one()) {}
+ 			audio_wait(10);
+@@ -3571,9 +3564,22 @@
+ 	if (delay_s > 300) {
+ 		delay_s = 300;
+ 	}
+-	printf("SWEET AUDIO: A0/A1 probe (lavaud=%u) in %u s\n", audio_step,
+-	    delay_s);
++	printf("SWEET AUDIO: A0/A1 probe (lavaud=%u) in %u s (gated on UI swaps>=5)\n",
++	    audio_step, delay_s);
+ 	audio_wait(delay_s * 1000);
++	{
++		extern volatile uint32_t sweet_fb_ui_swaps;
++		uint32_t waited_ms = 0;
++		while (sweet_fb_ui_swaps < 5 && waited_ms < 90000) {
++			audio_wait(500);
++			waited_ms += 500;
++		}
++		if (sweet_fb_ui_swaps >= 5) {
++			audio_wait(2000);
++		}
++		printf("SWEET AUDIO: starting ADSP load (swaps=%u, extra_wait=%u ms)\n",
++		    sweet_fb_ui_swaps, waited_ms);
++	}
+ 
+ 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
+ 	if (gcc == 0) {
+diff --git a/bsd/dev/lavender_modem.c b/bsd/dev/lavender_modem.c
+--- a/bsd/dev/lavender_modem.c
++++ b/bsd/dev/lavender_modem.c
+@@ -1649,9 +1649,22 @@
+ 	if (delay_s > 300) {
+ 		delay_s = 300;
+ 	}
+-	printf("SWEET MODEM: F1 step %u in %u s, clock mask %02x\n", step,
+-	    delay_s, clk_mask);
++	printf("SWEET MODEM: F1 step %u in %u s, clock mask %02x (gated on UI swaps>=5)\n",
++	    step, delay_s, clk_mask);
+ 	modem_wait(delay_s * 1000);
++	{
++		extern volatile uint32_t sweet_fb_ui_swaps;
++		uint32_t waited_ms = 0;
++		while (sweet_fb_ui_swaps < 5 && waited_ms < 90000) {
++			modem_wait(500);
++			waited_ms += 500;
++		}
++		if (sweet_fb_ui_swaps >= 5) {
++			modem_wait(5000);
++		}
++		printf("SWEET MODEM: starting modem load (swaps=%u, extra_wait=%u ms)\n",
++		    sweet_fb_ui_swaps, waited_ms);
++	}
+ 
+ 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
+ 	rst = ml_io_map(MSS_RESTART_PA, MSS_RESTART_SIZE);
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -6965,16 +6965,31 @@
+ 						g_ms = i2;
+ 						if (sk != NULL && (*sk & 1u) != 0) {
+ 							uint32_t rsz = 0;
++							struct smem_part_hdr *gpart = wlan_f2_partition((uint8_t *)smem, 0xfffeu, 0xfffeu);
+ 							const uint8_t *rstr = (const uint8_t *)wlan_f2_item(part, 421, &rsz);
++							if (rstr == NULL) {
++								rstr = (const uint8_t *)wlan_f2_item_cached(part, 421, &rsz);
++							}
++							if (rstr == NULL && gpart != NULL) {
++								rstr = (const uint8_t *)wlan_f2_item(gpart, 421, &rsz);
++							}
++							if (rstr == NULL && gpart != NULL) {
++								rstr = (const uint8_t *)wlan_f2_item_cached(gpart, 421, &rsz);
++							}
+ 							if (rstr != NULL && rsz > 0) {
+-								char rbuf[129];
+-								uint32_t rn = rsz < 128 ? rsz : 128;
++								char rbuf[161];
++								uint32_t rn = rsz < 160 ? rsz : 160;
+ 								for (uint32_t ri = 0; ri < rn; ri++) {
+ 									uint8_t c = rstr[ri];
+ 									rbuf[ri] = (c >= 0x20 && c < 0x7f) ? (char)c : ' ';
+ 								}
+ 								rbuf[rn] = 0;
+ 								printf("SWEET WLAN: SSR reason (item 421, %u B): %s\n", rsz, rbuf);
++							} else {
++								printf("SWEET WLAN: SSR reason item 421 not found (gpart=%d free %x/%x)\n",
++								    gpart != NULL,
++								    gpart != NULL ? gpart->free_uncached : 0,
++								    gpart != NULL ? gpart->free_cached : 0);
+ 							}
+ 							printf("SWEET WLAN: SSR FATAL (slave-kernel %08x), dropping en0\n",
+ 							    *sk);
