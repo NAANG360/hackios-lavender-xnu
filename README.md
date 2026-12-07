@@ -4,7 +4,7 @@ A non-commercial research port of **XNU 8796** (Darwin 22 / iOS 16) and the **iP
 
 > **Status (2026-12-03, patch `0729`):** Boots to the iOS 16.7.16 lock screen, home screen, and apps with **Adreno 512 GPU acceleration** (`LavenderGPU` + Mesa Freedreno `FD512` via `sweetgl.dylib`), **SDM660 MDP5 hardware double-buffered scanout** at 60 Hz, **WCN3990 Wi-Fi** (`en0` / `Apple80211` bridge + RAM-cached TFTP firmware), **hardware QUP I2C touch**, physical buttons, **USB CDC-NCM networking** (ping, SSH, live UDP kernel log), and **50 MHz 8-bit ADMA2 eMMC**. This is an active research bring-up, not yet a daily driver (Bluetooth, audio, camera, and remaining stability/storage edge cases are in progress). No Apple binaries are distributed in this repository.
 
-Built on top of upstream SDM660/XNU bring-up work (`aLpHa-Git-69/ios-lavender`, `dipa-studio/ios-sweet`, `MakrSas/ios-topaz`, and `pcorezzola/lavender-metal`), this repository tracks the full `lavender` kernel patch series (`0001`–`0729`), CI build/packaging pipeline, and hardware bring-up.
+This repository tracks the full `lavender` kernel patch series (`0001`–`0729`), CI build/packaging pipeline, and hardware bring-up.
 
 ---
 
@@ -144,18 +144,6 @@ tools/                      shim/ADT/payload builders, log pull/decoder, root he
 tests/                      patch validation and host tests (SDHCI mock, GPT, log ring, USB/keys)
 .github/workflows/xnu.yml   kernel, shim, and userdata CI
 ```
-
----
-
-## Credits
-
-- [`aLpHa-Git-69/ios-lavender`](https://github.com/aLpHa-Git-69/ios-lavender) — foundational lavender/whyred XNU tree, eMMC driver, shim, and bring-up notes.
-- [`dipa-studio/ios-sweet`](https://github.com/dipa-studio/ios-sweet) — upstream tooling and bring-up methodology.
-- [`MakrSas/ios-topaz`](https://github.com/MakrSas/ios-topaz) — reference for A73/A53 topology, MDP scanout, Wi-Fi, and GPU architecture.
-- [`pcorezzola/lavender-metal`](https://github.com/pcorezzola/lavender-metal) — Adreno 512 (A5xx) register/PM4 bring-up references.
-- [`ry-diffusion/bergamota`](https://github.com/ry-diffusion/bergamota) — `mkiosroot-macos.sh` and shim ideas.
-- [`oosexgang/hakios-xnu-kernel`](https://github.com/oosexgang/hakios-xnu-kernel) — XNU-on-Android methodology reference.
-- Apple's open-source XNU (`xnu-8796`) and the iOS 16.7.16 userland (**not** redistributed here).
 
 ---
 
