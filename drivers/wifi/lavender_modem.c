@@ -306,6 +306,14 @@ io_zero_pa(uint32_t pa, uint32_t n)
 	return 0;
 }
 
+void lavender_modem_kick(void);
+
+void
+lavender_modem_kick(void)
+{
+	thread_wakeup(&modem_chan);
+}
+
 static void
 modem_wait(unsigned ms)
 {
@@ -1649,7 +1657,10 @@ lavender_modem_thread(__unused void *arg, __unused wait_result_t wr_)
 	if (delay_s > 300) {
 		delay_s = 300;
 	}
-	printf("SWEET MODEM: F1 step %u in %u s, clock mask %02x (gated on UI swaps>=5)\n",
+	if (delay_s > 15) {
+		delay_s = 15;
+	}
+	printf("SWEET MODEM: F1 step %u in %u s, clock mask %02x (gated on UI swaps>=5 + ADSP)\n",
 	    step, delay_s, clk_mask);
 	modem_wait(delay_s * 1000);
 	{
@@ -1660,6 +1671,8 @@ lavender_modem_thread(__unused void *arg, __unused wait_result_t wr_)
 			modem_wait(500);
 			waited_ms += 500;
 		}
+		printf("SWEET MODEM: UI gate cleared (swaps=%u, ui_wait=%u ms, aud_done=%u)\n",
+		    sweet_fb_ui_swaps, waited_ms, lavender_audio_probe_done);
 		(void)PE_parse_boot_argn("lavaud", &aud_step, sizeof(aud_step));
 		if (aud_step != 0) {
 			while (lavender_audio_probe_done == 0 && aud_wait_ms < 60000) {
@@ -1669,8 +1682,8 @@ lavender_modem_thread(__unused void *arg, __unused wait_result_t wr_)
 		} else if (sweet_fb_ui_swaps >= 5) {
 			modem_wait(2000);
 		}
-		printf("SWEET MODEM: starting modem load (swaps=%u, ui_wait=%u ms, aud_wait=%u ms)\n",
-		    sweet_fb_ui_swaps, waited_ms, aud_wait_ms);
+		printf("SWEET MODEM: starting modem load (swaps=%u, ui_wait=%u ms, aud_wait=%u ms, aud_done=%u)\n",
+		    sweet_fb_ui_swaps, waited_ms, aud_wait_ms, lavender_audio_probe_done);
 	}
 
 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
@@ -1797,6 +1810,12 @@ lavender_modem_probe(void)
 }
 
 #else /* !ARM64_BOARD_CONFIG_LAVENDER */
+
+void lavender_modem_kick(void);
+void
+lavender_modem_kick(void)
+{
+}
 
 int lavender_modem_probe(void);
 int

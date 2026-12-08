@@ -2612,6 +2612,29 @@ audio_afe_port(void)
 			audio_wait(10);
 		}
 		printf("SWEET AUDIO: AFE INT0_MI2S_RX dig_cdc_clk + INT_MCLK_0 sent\n");
+		/*
+		 * 0746: 1:1 Linux msm8916-wcd-digital.c (0x152c0000): now that the ADSP
+		 * enabled dig_cdc_clk (9.6 MHz) and INT_MCLK_0, configure the internal
+		 * digital codec RX3 speaker path (I2S RX0 -> RX3 interpolator -> PDM).
+		 */
+		if (codec != 0) {
+			audio_wr(codec, 0x0a4, 0x01); /* TOP_CTL: 9.6 MHz digital MCLK */
+			audio_wr(codec, 0x024, 0x01); /* CLK_MCLK_CTL: MCLK_EN */
+			audio_wr(codec, 0x028, 0x03); /* CLK_PDM_CTL: PDM_EN | PDM_CLK_SEL_FB */
+			audio_wr(codec, 0x00c, 0x23); /* CLK_RX_I2S_CTL: 16-bit | 48 kHz */
+			audio_wr(codec, 0x198, 0x03); /* CONN_RX3_B1_CTL: RX3 MIX1 INP1 = RX1 */
+			audio_wr(codec, 0x020, 0x04); /* CLK_RX_B1_CTL: RX3_CLK_EN */
+			audio_wr(codec, 0x094, 0x00); /* RX3_B6_CTL: unmute RX3 */
+			audio_wr(codec, 0x09c, 0x00); /* RX3_VOL_CTL_B2_CTL: 0 dB */
+			audio_wait(15);
+			audio_wr(codec, 0x09c, 0x00); /* re-apply gain after interpolator enable */
+			audio_wr(codec, 0x0a0, 0x01); /* TOP_GAIN_UPDATE */
+			printf("SWEET AUDIO: LPASS digital codec RX3 init: top=%02x mclk=%02x pdm=%02x i2s=%02x conn3=%02x rxclk=%02x mute=%02x vol=%02x\n",
+			    audio_rd(codec, 0x0a4) & 0xffu, audio_rd(codec, 0x024) & 0xffu,
+			    audio_rd(codec, 0x028) & 0xffu, audio_rd(codec, 0x00c) & 0xffu,
+			    audio_rd(codec, 0x198) & 0xffu, audio_rd(codec, 0x020) & 0xffu,
+			    audio_rd(codec, 0x094) & 0xffu, audio_rd(codec, 0x09c) & 0xffu);
+		}
 	}
 
 	/* The MI2S bit clock: 48 kHz * 16 bits * 2 channels = 1.536 MHz. */
@@ -3556,6 +3579,7 @@ audio_apcs(void)
 }
 
 volatile uint32_t lavender_audio_probe_done = 0;
+extern void lavender_modem_kick(void);
 
 static void
 lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
@@ -3587,6 +3611,7 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 	if (gcc == 0) {
 		printf("SWEET AUDIO: GCC map failed\n");
 		lavender_audio_probe_done = 1;
+		lavender_modem_kick();
 		return;
 	}
 	audio_gcc();
@@ -3678,6 +3703,7 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 
 	printf("SWEET AUDIO: probe done (lavaud=%u)\n", audio_step);
 	lavender_audio_probe_done = 1;
+	lavender_modem_kick();
 }
 
 int

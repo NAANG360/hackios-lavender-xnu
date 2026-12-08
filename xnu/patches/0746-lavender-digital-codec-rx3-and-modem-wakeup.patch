@@ -1,0 +1,136 @@
+From: NAANG360 <79069568+NAANG360@users.noreply.github.com>
+Subject: [PATCH 0746] lavender: configure LPASS digital codec RX3 speaker path and wake modem immediately after ADSP probe
+
+1. bsd/dev/lavender_audio.c:
+   - Configure the LPASS internal digital codec (0x152c0000) 1:1 with Linux
+     sound/soc/codecs/msm8916-wcd-digital.c right after AFE dig_cdc_clk
+     (9.6 MHz) and INT_MCLK_0 succeed: TOP_CTL, MCLK_CTL, PDM_CTL, RX_I2S_CTL
+     (16-bit 48 kHz), CONN_RX3_B1_CTL (RX1 -> RX3 speaker interpolator),
+     CLK_RX_B1_CTL (RX3 clock), RX3_B6_CTL (unmute), RX3_VOL_CTL_B2_CTL (0 dB),
+     and TOP_GAIN_UPDATE, logging register readbacks.
+   - Call lavender_modem_kick() immediately when lavender_audio_probe_done = 1.
+2. bsd/dev/lavender_modem.c:
+   - Export lavender_modem_kick() -> thread_wakeup(&modem_chan).
+   - Cap upfront delay_s to 15 s (already UI + ADSP gated) and log UI-gate
+     clearance so modem bring-up starts promptly after ADSP probe completes.
+---
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -2612,6 +2612,29 @@
+ 			audio_wait(10);
+ 		}
+ 		printf("SWEET AUDIO: AFE INT0_MI2S_RX dig_cdc_clk + INT_MCLK_0 sent\n");
++		/*
++		 * 0746: 1:1 Linux msm8916-wcd-digital.c (0x152c0000): now that the ADSP
++		 * enabled dig_cdc_clk (9.6 MHz) and INT_MCLK_0, configure the internal
++		 * digital codec RX3 speaker path (I2S RX0 -> RX3 interpolator -> PDM).
++		 */
++		if (codec != 0) {
++			audio_wr(codec, 0x0a4, 0x01); /* TOP_CTL: 9.6 MHz digital MCLK */
++			audio_wr(codec, 0x024, 0x01); /* CLK_MCLK_CTL: MCLK_EN */
++			audio_wr(codec, 0x028, 0x03); /* CLK_PDM_CTL: PDM_EN | PDM_CLK_SEL_FB */
++			audio_wr(codec, 0x00c, 0x23); /* CLK_RX_I2S_CTL: 16-bit | 48 kHz */
++			audio_wr(codec, 0x198, 0x03); /* CONN_RX3_B1_CTL: RX3 MIX1 INP1 = RX1 */
++			audio_wr(codec, 0x020, 0x04); /* CLK_RX_B1_CTL: RX3_CLK_EN */
++			audio_wr(codec, 0x094, 0x00); /* RX3_B6_CTL: unmute RX3 */
++			audio_wr(codec, 0x09c, 0x00); /* RX3_VOL_CTL_B2_CTL: 0 dB */
++			audio_wait(15);
++			audio_wr(codec, 0x09c, 0x00); /* re-apply gain after interpolator enable */
++			audio_wr(codec, 0x0a0, 0x01); /* TOP_GAIN_UPDATE */
++			printf("SWEET AUDIO: LPASS digital codec RX3 init: top=%02x mclk=%02x pdm=%02x i2s=%02x conn3=%02x rxclk=%02x mute=%02x vol=%02x\n",
++			    audio_rd(codec, 0x0a4) & 0xffu, audio_rd(codec, 0x024) & 0xffu,
++			    audio_rd(codec, 0x028) & 0xffu, audio_rd(codec, 0x00c) & 0xffu,
++			    audio_rd(codec, 0x198) & 0xffu, audio_rd(codec, 0x020) & 0xffu,
++			    audio_rd(codec, 0x094) & 0xffu, audio_rd(codec, 0x09c) & 0xffu);
++		}
+ 	}
+ 
+ 	/* The MI2S bit clock: 48 kHz * 16 bits * 2 channels = 1.536 MHz. */
+@@ -3556,6 +3579,7 @@
+ }
+ 
+ volatile uint32_t lavender_audio_probe_done = 0;
++extern void lavender_modem_kick(void);
+ 
+ static void
+ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
+@@ -3587,6 +3611,7 @@
+ 	if (gcc == 0) {
+ 		printf("SWEET AUDIO: GCC map failed\n");
+ 		lavender_audio_probe_done = 1;
++		lavender_modem_kick();
+ 		return;
+ 	}
+ 	audio_gcc();
+@@ -3678,6 +3703,7 @@
+ 
+ 	printf("SWEET AUDIO: probe done (lavaud=%u)\n", audio_step);
+ 	lavender_audio_probe_done = 1;
++	lavender_modem_kick();
+ }
+ 
+ int
+diff --git a/bsd/dev/lavender_modem.c b/bsd/dev/lavender_modem.c
+--- a/bsd/dev/lavender_modem.c
++++ b/bsd/dev/lavender_modem.c
+@@ -306,6 +306,14 @@
+ 	return 0;
+ }
+ 
++void lavender_modem_kick(void);
++
++void
++lavender_modem_kick(void)
++{
++	thread_wakeup(&modem_chan);
++}
++
+ static void
+ modem_wait(unsigned ms)
+ {
+@@ -1649,7 +1657,10 @@
+ 	if (delay_s > 300) {
+ 		delay_s = 300;
+ 	}
+-	printf("SWEET MODEM: F1 step %u in %u s, clock mask %02x (gated on UI swaps>=5)\n",
++	if (delay_s > 15) {
++		delay_s = 15;
++	}
++	printf("SWEET MODEM: F1 step %u in %u s, clock mask %02x (gated on UI swaps>=5 + ADSP)\n",
+ 	    step, delay_s, clk_mask);
+ 	modem_wait(delay_s * 1000);
+ 	{
+@@ -1660,6 +1671,8 @@
+ 			modem_wait(500);
+ 			waited_ms += 500;
+ 		}
++		printf("SWEET MODEM: UI gate cleared (swaps=%u, ui_wait=%u ms, aud_done=%u)\n",
++		    sweet_fb_ui_swaps, waited_ms, lavender_audio_probe_done);
+ 		(void)PE_parse_boot_argn("lavaud", &aud_step, sizeof(aud_step));
+ 		if (aud_step != 0) {
+ 			while (lavender_audio_probe_done == 0 && aud_wait_ms < 60000) {
+@@ -1669,8 +1682,8 @@
+ 		} else if (sweet_fb_ui_swaps >= 5) {
+ 			modem_wait(2000);
+ 		}
+-		printf("SWEET MODEM: starting modem load (swaps=%u, ui_wait=%u ms, aud_wait=%u ms)\n",
+-		    sweet_fb_ui_swaps, waited_ms, aud_wait_ms);
++		printf("SWEET MODEM: starting modem load (swaps=%u, ui_wait=%u ms, aud_wait=%u ms, aud_done=%u)\n",
++		    sweet_fb_ui_swaps, waited_ms, aud_wait_ms, lavender_audio_probe_done);
+ 	}
+ 
+ 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
+@@ -1798,6 +1811,12 @@
+ 
+ #else /* !ARM64_BOARD_CONFIG_LAVENDER */
+ 
++void lavender_modem_kick(void);
++void
++lavender_modem_kick(void)
++{
++}
++
+ int lavender_modem_probe(void);
+ int
+ lavender_modem_probe(void)
