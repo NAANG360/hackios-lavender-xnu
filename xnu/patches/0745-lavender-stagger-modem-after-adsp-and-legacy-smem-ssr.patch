@@ -1,0 +1,112 @@
+From: NAANG360 <79069568+NAANG360@users.noreply.github.com>
+Subject: [PATCH 0745] lavender: stagger modem load after ADSP probe completes and add legacy SMEM toc[421] SSR fallback
+
+1. bsd/dev/lavender_audio.c & bsd/dev/lavender_modem.c:
+   - Export volatile uint32_t lavender_audio_probe_done when ADSP bring-up ends.
+   - Have lavender_modem_thread wait for lavender_audio_probe_done (up to 60 s
+     when lavaud != 0) so ADSP (31 MB) and Modem (123 MB) never contend on eMMC
+     simultaneously right after the Lock Screen appears.
+2. bsd/dev/lavender_wlan.c:
+   - Add legacy smem_header->toc[421] fallback (SMEM_PA + 0xd0 + 421*16) when
+     reading SMEM_SSR_REASON_MSS0 on SSR FATAL, and log ltoc metadata if absent.
+---
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -3555,6 +3555,8 @@
+ 	    (audio_rd(apcs, 0x008) >> 10) & 1u);
+ }
+ 
++volatile uint32_t lavender_audio_probe_done = 0;
++
+ static void
+ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -3584,6 +3586,7 @@
+ 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
+ 	if (gcc == 0) {
+ 		printf("SWEET AUDIO: GCC map failed\n");
++		lavender_audio_probe_done = 1;
+ 		return;
+ 	}
+ 	audio_gcc();
+@@ -3674,6 +3677,7 @@
+ 	}
+ 
+ 	printf("SWEET AUDIO: probe done (lavaud=%u)\n", audio_step);
++	lavender_audio_probe_done = 1;
+ }
+ 
+ int
+@@ -3704,6 +3708,7 @@
+ 
+ #else /* !ARM64_BOARD_CONFIG_LAVENDER */
+ 
++volatile uint32_t lavender_audio_probe_done = 1;
+ int lavender_audio_probe(void);
+ int
+ lavender_audio_probe(void)
+diff --git a/bsd/dev/lavender_modem.c b/bsd/dev/lavender_modem.c
+--- a/bsd/dev/lavender_modem.c
++++ b/bsd/dev/lavender_modem.c
+@@ -1654,16 +1654,23 @@
+ 	modem_wait(delay_s * 1000);
+ 	{
+ 		extern volatile uint32_t sweet_fb_ui_swaps;
+-		uint32_t waited_ms = 0;
++		extern volatile uint32_t lavender_audio_probe_done;
++		uint32_t waited_ms = 0, aud_wait_ms = 0, aud_step = 0;
+ 		while (sweet_fb_ui_swaps < 5 && waited_ms < 90000) {
+ 			modem_wait(500);
+ 			waited_ms += 500;
+ 		}
+-		if (sweet_fb_ui_swaps >= 5) {
+-			modem_wait(5000);
+-		}
+-		printf("SWEET MODEM: starting modem load (swaps=%u, extra_wait=%u ms)\n",
+-		    sweet_fb_ui_swaps, waited_ms);
++		(void)PE_parse_boot_argn("lavaud", &aud_step, sizeof(aud_step));
++		if (aud_step != 0) {
++			while (lavender_audio_probe_done == 0 && aud_wait_ms < 60000) {
++				modem_wait(500);
++				aud_wait_ms += 500;
++			}
++		} else if (sweet_fb_ui_swaps >= 5) {
++			modem_wait(2000);
++		}
++		printf("SWEET MODEM: starting modem load (swaps=%u, ui_wait=%u ms, aud_wait=%u ms)\n",
++		    sweet_fb_ui_swaps, waited_ms, aud_wait_ms);
+ 	}
+ 
+ 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -6976,6 +6976,13 @@
+ 							if (rstr == NULL && gpart != NULL) {
+ 								rstr = (const uint8_t *)wlan_f2_item_cached(gpart, 421, &rsz);
+ 							}
++							const uint32_t *ltoc = (const uint32_t *)((const uint8_t *)smem + 0xd0u + 421u * 16u);
++							uint32_t l_alloc = ltoc[0], l_off = ltoc[1], l_sz = ltoc[2];
++							if (rstr == NULL && l_alloc != 0 && l_sz > 0 &&
++							    l_off < SMEM_F2_SIZE && l_off + l_sz <= SMEM_F2_SIZE) {
++								rstr = (const uint8_t *)smem + l_off;
++								rsz = l_sz;
++							}
+ 							if (rstr != NULL && rsz > 0) {
+ 								char rbuf[161];
+ 								uint32_t rn = rsz < 160 ? rsz : 160;
+@@ -6986,10 +6993,11 @@
+ 								rbuf[rn] = 0;
+ 								printf("SWEET WLAN: SSR reason (item 421, %u B): %s\n", rsz, rbuf);
+ 							} else {
+-								printf("SWEET WLAN: SSR reason item 421 not found (gpart=%d free %x/%x)\n",
++								printf("SWEET WLAN: SSR reason item 421 not found (gpart=%d free %x/%x ltoc %u/%x/%u)\n",
+ 								    gpart != NULL,
+ 								    gpart != NULL ? gpart->free_uncached : 0,
+-								    gpart != NULL ? gpart->free_cached : 0);
++								    gpart != NULL ? gpart->free_cached : 0,
++								    l_alloc, l_off, l_sz);
+ 							}
+ 							printf("SWEET WLAN: SSR FATAL (slave-kernel %08x), dropping en0\n",
+ 							    *sk);

@@ -509,9 +509,9 @@ jobs:
           }
 
           WIFI_DIAG_ARGS=""
-          SWEETWLAN_STEP="${{ inputs.sweetwlan_step }}"
-          SWEETMODEM_STEP="${{ inputs.sweetmodem_step }}"
-          LAVAUD_STEP="${{ inputs.lavaud_step }}"
+          SWEETWLAN_STEP="${{ inputs.sweetwlan_step || '4' }}"
+          SWEETMODEM_STEP="${{ inputs.sweetmodem_step || '3' }}"
+          LAVAUD_STEP="${{ inputs.lavaud_step || '13' }}"
           if [ -n "$SWEETWLAN_STEP" ] && [ "$SWEETWLAN_STEP" != "0" ]; then
             WIFI_DIAG_ARGS="$WIFI_DIAG_ARGS sweetwlan=$SWEETWLAN_STEP sweetwlandelay=4"
           fi

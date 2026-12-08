@@ -6976,6 +6976,13 @@ lavender_wlan_after_modem(void)
 							if (rstr == NULL && gpart != NULL) {
 								rstr = (const uint8_t *)wlan_f2_item_cached(gpart, 421, &rsz);
 							}
+							const uint32_t *ltoc = (const uint32_t *)((const uint8_t *)smem + 0xd0u + 421u * 16u);
+							uint32_t l_alloc = ltoc[0], l_off = ltoc[1], l_sz = ltoc[2];
+							if (rstr == NULL && l_alloc != 0 && l_sz > 0 &&
+							    l_off < SMEM_F2_SIZE && l_off + l_sz <= SMEM_F2_SIZE) {
+								rstr = (const uint8_t *)smem + l_off;
+								rsz = l_sz;
+							}
 							if (rstr != NULL && rsz > 0) {
 								char rbuf[161];
 								uint32_t rn = rsz < 160 ? rsz : 160;
@@ -6986,10 +6993,11 @@ lavender_wlan_after_modem(void)
 								rbuf[rn] = 0;
 								printf("SWEET WLAN: SSR reason (item 421, %u B): %s\n", rsz, rbuf);
 							} else {
-								printf("SWEET WLAN: SSR reason item 421 not found (gpart=%d free %x/%x)\n",
+								printf("SWEET WLAN: SSR reason item 421 not found (gpart=%d free %x/%x ltoc %u/%x/%u)\n",
 								    gpart != NULL,
 								    gpart != NULL ? gpart->free_uncached : 0,
-								    gpart != NULL ? gpart->free_cached : 0);
+								    gpart != NULL ? gpart->free_cached : 0,
+								    l_alloc, l_off, l_sz);
 							}
 							printf("SWEET WLAN: SSR FATAL (slave-kernel %08x), dropping en0\n",
 							    *sk);

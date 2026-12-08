@@ -3555,6 +3555,8 @@ audio_apcs(void)
 	    (audio_rd(apcs, 0x008) >> 10) & 1u);
 }
 
+volatile uint32_t lavender_audio_probe_done = 0;
+
 static void
 lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -3584,6 +3586,7 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
 	if (gcc == 0) {
 		printf("SWEET AUDIO: GCC map failed\n");
+		lavender_audio_probe_done = 1;
 		return;
 	}
 	audio_gcc();
@@ -3674,6 +3677,7 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 	}
 
 	printf("SWEET AUDIO: probe done (lavaud=%u)\n", audio_step);
+	lavender_audio_probe_done = 1;
 }
 
 int
@@ -3704,6 +3708,7 @@ lavender_audio_probe(void)
 
 #else /* !ARM64_BOARD_CONFIG_LAVENDER */
 
+volatile uint32_t lavender_audio_probe_done = 1;
 int lavender_audio_probe(void);
 int
 lavender_audio_probe(void)
