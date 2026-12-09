@@ -56,8 +56,10 @@
 #include <sys/conf.h>
 #include <sys/uio.h>
 #include <miscfs/devfs/devfs.h>
-#include <net/kpi_interface.h>
+#include <sys/sockio.h>
+#include <net/if.h>
 #include <net/if_types.h>
+#include <net/kpi_interface.h>
 #include <kern/locks.h>
 #include <arm/caches_internal.h>
 #include <vm/vm_kern.h>
@@ -3032,12 +3034,12 @@ cell_pdp_attach_once(void)
 	p.type = IFT_CELLULAR;
 	p.output = cell_pdp_output;
 	p.ioctl = cell_pdp_ioctl;
-	p.mtu = 1500;
 	err = ifnet_allocate(&p, &cell_st.pdp_ifp);
 	if (err != 0) {
 		printf("SWEET CELL: pdp_ip0 allocate err=%d\n", err);
 		return;
 	}
+	(void)ifnet_set_mtu(cell_st.pdp_ifp, 1500);
 	(void)ifnet_set_flags(cell_st.pdp_ifp, IFF_UP | IFF_POINTOPOINT | IFF_MULTICAST | IFF_RUNNING, 0xffff);
 	err = ifnet_attach(cell_st.pdp_ifp, NULL);
 	if (err == 0) {

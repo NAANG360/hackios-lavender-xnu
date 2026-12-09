@@ -1,0 +1,36 @@
+From: NAANG360 <79069568+NAANG360@users.noreply.github.com>
+Subject: [PATCH 0751] lavender: fix pdp_ip0 XNU ifnet build (<net/if.h> + ifnet_set_mtu)
+
+Include <sys/sockio.h> and <net/if.h> in bsd/dev/lavender_wlan.c for
+IFF_* flags and SIOCSIFFLAGS, and replace the nonexistent
+ifnet_init_params.mtu field with ifnet_set_mtu(cell_st.pdp_ifp, 1500).
+---
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -56,8 +56,10 @@
+ #include <sys/conf.h>
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
++#include <sys/sockio.h>
++#include <net/if.h>
++#include <net/if_types.h>
+ #include <net/kpi_interface.h>
+-#include <net/if_types.h>
+ #include <kern/locks.h>
+ #include <arm/caches_internal.h>
+ #include <vm/vm_kern.h>
+@@ -3032,12 +3034,12 @@
+ 	p.type = IFT_CELLULAR;
+ 	p.output = cell_pdp_output;
+ 	p.ioctl = cell_pdp_ioctl;
+-	p.mtu = 1500;
+ 	err = ifnet_allocate(&p, &cell_st.pdp_ifp);
+ 	if (err != 0) {
+ 		printf("SWEET CELL: pdp_ip0 allocate err=%d\n", err);
+ 		return;
+ 	}
++	(void)ifnet_set_mtu(cell_st.pdp_ifp, 1500);
+ 	(void)ifnet_set_flags(cell_st.pdp_ifp, IFF_UP | IFF_POINTOPOINT | IFF_MULTICAST | IFF_RUNNING, 0xffff);
+ 	err = ifnet_attach(cell_st.pdp_ifp, NULL);
+ 	if (err == 0) {
