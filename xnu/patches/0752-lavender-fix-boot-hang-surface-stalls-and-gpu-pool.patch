@@ -1,0 +1,104 @@
+From: NAANG360 <79069568+NAANG360@users.noreply.github.com>
+Subject: [PATCH 0752] lavender: fix Apple-logo hang (swaps>=12 gate), eliminate 100ms surface zone_gc stalls, and expand GPU pool to 192 MiB
+
+1. bsd/dev/lavender_audio.c & bsd/dev/lavender_modem.c:
+   - Raise UI gate from sweet_fb_ui_swaps >= 5 (still Apple logo) to >= 12
+     (Lock Screen live) so ADSP (31 MiB) and MPSS (123 MiB) never starve
+     SpringBoard on eMMC during early boot.
+2. iokit/Kernel/arm/SweetSurface.cpp:
+   - Gate backboardd physically-contiguous scanout allocations to early boot
+     (sweet_fb_ui_swaps < 8) so runtime 10 MiB surface allocations go straight
+     to non-contiguous RAM instead of stalling ~100 ms in
+     vm_page_find_contiguous(num=622) + zone_gc.
+3. iokit/Kernel/arm/LavenderGPU.cpp:
+   - Expand early contiguous GPU pool top tier from 128 MiB to 192 MiB (with
+     160/128/96/... fallback) so 6 MiB+ FBO/texture allocations stop failing
+     with kIOReturnNoMemory (e00002bd) under SpringBoard + Photos/Dialer.
+---
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -3911,17 +3911,17 @@
+ 	if (delay_s > 300) {
+ 		delay_s = 300;
+ 	}
+-	printf("SWEET AUDIO: A0/A1 probe (lavaud=%u) in %u s (gated on UI swaps>=5)\n",
++	printf("SWEET AUDIO: A0/A1 probe (lavaud=%u) in %u s (gated on UI swaps>=12)\n",
+ 	    audio_step, delay_s);
+ 	audio_wait(delay_s * 1000);
+ 	{
+ 		extern volatile uint32_t sweet_fb_ui_swaps;
+ 		uint32_t waited_ms = 0;
+-		while (sweet_fb_ui_swaps < 5 && waited_ms < 90000) {
++		while (sweet_fb_ui_swaps < 12 && waited_ms < 120000) {
+ 			audio_wait(500);
+ 			waited_ms += 500;
+ 		}
+-		if (sweet_fb_ui_swaps >= 5) {
++		if (sweet_fb_ui_swaps >= 12) {
+ 			audio_wait(2000);
+ 		}
+ 		printf("SWEET AUDIO: starting ADSP load (swaps=%u, extra_wait=%u ms)\n",
+diff --git a/bsd/dev/lavender_modem.c b/bsd/dev/lavender_modem.c
+--- a/bsd/dev/lavender_modem.c
++++ b/bsd/dev/lavender_modem.c
+@@ -1660,14 +1660,14 @@
+ 	if (delay_s > 15) {
+ 		delay_s = 15;
+ 	}
+-	printf("SWEET MODEM: F1 step %u in %u s, clock mask %02x (gated on UI swaps>=5 + ADSP)\n",
++	printf("SWEET MODEM: F1 step %u in %u s, clock mask %02x (gated on UI swaps>=12 + ADSP)\n",
+ 	    step, delay_s, clk_mask);
+ 	modem_wait(delay_s * 1000);
+ 	{
+ 		extern volatile uint32_t sweet_fb_ui_swaps;
+ 		extern volatile uint32_t lavender_audio_probe_done;
+ 		uint32_t waited_ms = 0, aud_wait_ms = 0, aud_step = 0;
+-		while (sweet_fb_ui_swaps < 5 && waited_ms < 90000) {
++		while (sweet_fb_ui_swaps < 12 && waited_ms < 120000) {
+ 			modem_wait(500);
+ 			waited_ms += 500;
+ 		}
+@@ -1679,7 +1679,7 @@
+ 				modem_wait(500);
+ 				aud_wait_ms += 500;
+ 			}
+-		} else if (sweet_fb_ui_swaps >= 5) {
++		} else if (sweet_fb_ui_swaps >= 12) {
+ 			modem_wait(2000);
+ 		}
+ 		printf("SWEET MODEM: starting modem load (swaps=%u, ui_wait=%u ms, aud_wait=%u ms, aud_done=%u)\n",
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -844,7 +844,15 @@
+ 	char creator_name[32];
+ 	proc_selfname(creator_name, sizeof(creator_name));
+ 	bool is_backboardd = (strcmp(creator_name, "backboardd") == 0);
+-	if (ret == kIOReturnSuccess && s->memory == NULL && is_backboardd && sweet_scanout_eligible(s)) {
++	/*
++	 * 0752: Only attempt physically contiguous scanout allocations during early
++	 * backboardd bring-up (sweet_fb_ui_swaps < 8) while low RAM is unfragmented.
++	 * Runtime 10 MiB contiguous requests always fail after boot and stall the UI
++	 * for ~100 ms in vm_page_find_contiguous(num=622) + zone_gc.
++	 */
++	extern volatile uint32_t sweet_fb_ui_swaps;
++	if (ret == kIOReturnSuccess && s->memory == NULL && is_backboardd &&
++	    sweet_fb_ui_swaps < 8 && sweet_scanout_eligible(s)) {
+ 		int slot = sweet_scanout_alloc_slot();
+ 		if (slot >= 0) {
+ 			/*
+diff --git a/iokit/Kernel/arm/LavenderGPU.cpp b/iokit/Kernel/arm/LavenderGPU.cpp
+--- a/iokit/Kernel/arm/LavenderGPU.cpp
++++ b/iokit/Kernel/arm/LavenderGPU.cpp
+@@ -127,8 +127,8 @@
+ 	 * keep 64 MiB of extra low-RAM headroom during GUI bring-up.
+ 	 */
+ 	static const uint64_t sizes[] = {
+-		128ull << 20, 96ull << 20, 64ull << 20, 48ull << 20,
+-		32ull << 20, 16ull << 20
++		192ull << 20, 160ull << 20, 128ull << 20, 96ull << 20,
++		64ull << 20, 48ull << 20, 32ull << 20, 16ull << 20
+ 	};
+ 
+ 	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]) && gPool == NULL; i++) {

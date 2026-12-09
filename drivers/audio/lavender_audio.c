@@ -3911,17 +3911,17 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 	if (delay_s > 300) {
 		delay_s = 300;
 	}
-	printf("SWEET AUDIO: A0/A1 probe (lavaud=%u) in %u s (gated on UI swaps>=5)\n",
+	printf("SWEET AUDIO: A0/A1 probe (lavaud=%u) in %u s (gated on UI swaps>=12)\n",
 	    audio_step, delay_s);
 	audio_wait(delay_s * 1000);
 	{
 		extern volatile uint32_t sweet_fb_ui_swaps;
 		uint32_t waited_ms = 0;
-		while (sweet_fb_ui_swaps < 5 && waited_ms < 90000) {
+		while (sweet_fb_ui_swaps < 12 && waited_ms < 120000) {
 			audio_wait(500);
 			waited_ms += 500;
 		}
-		if (sweet_fb_ui_swaps >= 5) {
+		if (sweet_fb_ui_swaps >= 12) {
 			audio_wait(2000);
 		}
 		printf("SWEET AUDIO: starting ADSP load (swaps=%u, extra_wait=%u ms)\n",

@@ -844,7 +844,15 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 	char creator_name[32];
 	proc_selfname(creator_name, sizeof(creator_name));
 	bool is_backboardd = (strcmp(creator_name, "backboardd") == 0);
-	if (ret == kIOReturnSuccess && s->memory == NULL && is_backboardd && sweet_scanout_eligible(s)) {
+	/*
+	 * 0752: Only attempt physically contiguous scanout allocations during early
+	 * backboardd bring-up (sweet_fb_ui_swaps < 8) while low RAM is unfragmented.
+	 * Runtime 10 MiB contiguous requests always fail after boot and stall the UI
+	 * for ~100 ms in vm_page_find_contiguous(num=622) + zone_gc.
+	 */
+	extern volatile uint32_t sweet_fb_ui_swaps;
+	if (ret == kIOReturnSuccess && s->memory == NULL && is_backboardd &&
+	    sweet_fb_ui_swaps < 8 && sweet_scanout_eligible(s)) {
 		int slot = sweet_scanout_alloc_slot();
 		if (slot >= 0) {
 			/*

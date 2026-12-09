@@ -127,8 +127,8 @@ lavPoolInit(void)
 	 * keep 64 MiB of extra low-RAM headroom during GUI bring-up.
 	 */
 	static const uint64_t sizes[] = {
-		128ull << 20, 96ull << 20, 64ull << 20, 48ull << 20,
-		32ull << 20, 16ull << 20
+		192ull << 20, 160ull << 20, 128ull << 20, 96ull << 20,
+		64ull << 20, 48ull << 20, 32ull << 20, 16ull << 20
 	};
 
 	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]) && gPool == NULL; i++) {

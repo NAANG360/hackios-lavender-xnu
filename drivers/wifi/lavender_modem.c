@@ -1660,14 +1660,14 @@ lavender_modem_thread(__unused void *arg, __unused wait_result_t wr_)
 	if (delay_s > 15) {
 		delay_s = 15;
 	}
-	printf("SWEET MODEM: F1 step %u in %u s, clock mask %02x (gated on UI swaps>=5 + ADSP)\n",
+	printf("SWEET MODEM: F1 step %u in %u s, clock mask %02x (gated on UI swaps>=12 + ADSP)\n",
 	    step, delay_s, clk_mask);
 	modem_wait(delay_s * 1000);
 	{
 		extern volatile uint32_t sweet_fb_ui_swaps;
 		extern volatile uint32_t lavender_audio_probe_done;
 		uint32_t waited_ms = 0, aud_wait_ms = 0, aud_step = 0;
-		while (sweet_fb_ui_swaps < 5 && waited_ms < 90000) {
+		while (sweet_fb_ui_swaps < 12 && waited_ms < 120000) {
 			modem_wait(500);
 			waited_ms += 500;
 		}
@@ -1679,7 +1679,7 @@ lavender_modem_thread(__unused void *arg, __unused wait_result_t wr_)
 				modem_wait(500);
 				aud_wait_ms += 500;
 			}
-		} else if (sweet_fb_ui_swaps >= 5) {
+		} else if (sweet_fb_ui_swaps >= 12) {
 			modem_wait(2000);
 		}
 		printf("SWEET MODEM: starting modem load (swaps=%u, ui_wait=%u ms, aud_wait=%u ms, aud_done=%u)\n",
