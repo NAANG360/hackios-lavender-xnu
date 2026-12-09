@@ -56,6 +56,8 @@
 #include <sys/conf.h>
 #include <sys/uio.h>
 #include <miscfs/devfs/devfs.h>
+#include <net/kpi_interface.h>
+#include <net/if_types.h>
 #include <kern/locks.h>
 #include <arm/caches_internal.h>
 #include <vm/vm_kern.h>
@@ -2857,19 +2859,25 @@ wlan_svc_announce(void)
 #define QMI_SVC_DMS       0x02u
 #define QMI_SVC_NAS       0x03u
 #define QMI_SVC_UIM       0x0bu
+#define QMI_SVC_IPA       0x31u
 
 #define PORT_CELL_DMS     0x4010u
 #define PORT_CELL_UIM     0x4011u
 #define PORT_CELL_NAS     0x4012u
 #define PORT_CELL_WDS     0x4013u
+#define PORT_CELL_IPA     0x4014u
 
 static struct {
 	uint32_t dms_node, dms_port;
 	uint32_t uim_node, uim_port;
 	uint32_t nas_node, nas_port;
 	uint32_t wds_node, wds_port;
+	uint32_t ipa_node, ipa_port;
 	uint16_t txn;
 	boolean_t cdev_ready;
+	boolean_t pdp_attached;
+	boolean_t ipa_ready;
+	ifnet_t pdp_ifp;
 	char mfr[32];
 	char model[32];
 	char imei[32];
@@ -2979,6 +2987,64 @@ cell_qmi_rx(uint32_t dst_port, const uint8_t *d, uint32_t len)
 			cell_st.rssi_dbm = (int8_t)v[0];
 			printf("SWEET CELL: NAS rssi=%d dBm\n", (int)cell_st.rssi_dbm);
 		}
+	} else if (dst_port == PORT_CELL_IPA) {
+		cell_st.ipa_ready = TRUE;
+		printf("SWEET CELL: IPA QMI rsp msg=0x%04x len=%u\n", msg_id, len);
+	}
+}
+
+static errno_t
+cell_pdp_output(ifnet_t ifp __unused, mbuf_t m)
+{
+	mbuf_freem(m);
+	return 0;
+}
+
+static errno_t
+cell_pdp_ioctl(ifnet_t ifp, unsigned long cmd, void *data __unused)
+{
+	if (cmd == SIOCSIFFLAGS) {
+		if (ifnet_flags(ifp) & IFF_UP) {
+			(void)ifnet_set_flags(ifp, IFF_RUNNING, IFF_RUNNING);
+		} else {
+			(void)ifnet_set_flags(ifp, 0, IFF_RUNNING);
+		}
+		return 0;
+	}
+	return 0;
+}
+
+static void
+cell_pdp_attach_once(void)
+{
+	struct ifnet_init_params p;
+	errno_t err;
+
+	if (cell_st.pdp_attached) {
+		return;
+	}
+	bzero(&p, sizeof(p));
+	p.uniqueid = "lavender-pdp0";
+	p.uniqueid_len = 13;
+	p.name = "pdp_ip";
+	p.unit = 0;
+	p.family = IFNET_FAMILY_CELLULAR;
+	p.type = IFT_CELLULAR;
+	p.output = cell_pdp_output;
+	p.ioctl = cell_pdp_ioctl;
+	p.mtu = 1500;
+	err = ifnet_allocate(&p, &cell_st.pdp_ifp);
+	if (err != 0) {
+		printf("SWEET CELL: pdp_ip0 allocate err=%d\n", err);
+		return;
+	}
+	(void)ifnet_set_flags(cell_st.pdp_ifp, IFF_UP | IFF_POINTOPOINT | IFF_MULTICAST | IFF_RUNNING, 0xffff);
+	err = ifnet_attach(cell_st.pdp_ifp, NULL);
+	if (err == 0) {
+		cell_st.pdp_attached = TRUE;
+		printf("SWEET CELL: pdp_ip0 cellular ifnet attached (IPA=%u)\n", cell_st.ipa_ready ? 1u : 0u);
+	} else {
+		printf("SWEET CELL: pdp_ip0 attach err=%d\n", err);
 	}
 }
 
@@ -3068,6 +3134,18 @@ cell_cdev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 	} else if (strncmp(cmd, "AT+COPS?", 8) == 0) {
 		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
 		    "\r\n+COPS: 0,0,\"%s\",7\r\n\r\nOK\r\n", cell_st.carrier[0] ? cell_st.carrier : "");
+	} else if (strncmp(cmd, "AT+CGMR", 7) == 0) {
+		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
+		    "\r\nMPSS.AT.4.0.c2-SDM660\r\n\r\nOK\r\n");
+	} else if (strncmp(cmd, "AT+CFUN?", 8) == 0) {
+		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
+		    "\r\n+CFUN: 1\r\n\r\nOK\r\n");
+	} else if (strncmp(cmd, "AT+CGREG?", 9) == 0 || strncmp(cmd, "AT+CEREG?", 9) == 0) {
+		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
+		    "\r\n+CEREG: 0,%u\r\n\r\nOK\r\n", cell_st.reg_state == 1 ? 1u : 0u);
+	} else if (strncmp(cmd, "AT+CGDCONT?", 11) == 0) {
+		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
+		    "\r\n+CGDCONT: 1,\"IPV4V6\",\"internet\",\"0.0.0.0\",0,0\r\n\r\nOK\r\n");
 	} else if (strncmp(cmd, "AT+POLL", 7) == 0) {
 		cell_qmi_send_empty(PORT_CELL_UIM, cell_st.uim_node, cell_st.uim_port, 0x002fu);
 		cell_qmi_send_empty(PORT_CELL_NAS, cell_st.nas_node, cell_st.nas_port, 0x0024u);
@@ -3107,8 +3185,12 @@ cell_cdev_init_once(void)
 	if (maj >= 0) {
 		(void)devfs_make_node(makedev(maj, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL,
 		    0666, "lavender-cell");
+		(void)devfs_make_node(makedev(maj, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL,
+		    0666, "dlci.spi-baseband.0");
+		(void)devfs_make_node(makedev(maj, 2), DEVFS_CHAR, UID_ROOT, GID_WHEEL,
+		    0666, "dlci.spi-baseband.extra_0");
 		cell_st.cdev_ready = TRUE;
-		printf("SWEET CELL: /dev/lavender-cell CommCenter AT/QMI bridge ready (major %d)\n", maj);
+		printf("SWEET CELL: /dev/lavender-cell + /dev/dlci.spi-baseband.{0,extra_0} ready (major %d)\n", maj);
 	}
 }
 
@@ -3138,6 +3220,13 @@ cell_on_new_server(uint32_t svc, uint32_t node, uint32_t port)
 		cell_st.wds_node = node;
 		cell_st.wds_port = port;
 		printf("SWEET CELL: *** WDS 0x01 up at %u:%x (LTE data ready) ***\n", node, port);
+		cell_pdp_attach_once();
+	} else if (svc == QMI_SVC_IPA && cell_st.ipa_port == 0) {
+		cell_st.ipa_node = node;
+		cell_st.ipa_port = port;
+		printf("SWEET CELL: *** IPA 0x31 up at %u:%x — sending IPA_IND_REG + INIT_MODEM ***\n", node, port);
+		cell_qmi_send_empty(PORT_CELL_IPA, node, port, 0x0020u);
+		cell_qmi_send_empty(PORT_CELL_IPA, node, port, 0x0021u);
 	}
 }
 
@@ -3155,7 +3244,7 @@ wlan_svc_rx(uint32_t src_node, uint32_t src_port, uint32_t dst_port,
 		wlfw_rx(src_node, src_port, d, len);
 		return TRUE;
 	}
-	if (dst_port >= PORT_CELL_DMS && dst_port <= PORT_CELL_WDS) {
+	if (dst_port >= PORT_CELL_DMS && dst_port <= PORT_CELL_IPA) {
 		cell_qmi_rx(dst_port, d, len);
 		return TRUE;
 	}
@@ -3244,7 +3333,7 @@ wlan_qrtr_rx(const uint8_t *p, uint32_t len)
 			q_wlfw_seen = TRUE;
 			wlfw_start(c->c, c->d);
 		} else if (c->a == QMI_SVC_DMS || c->a == QMI_SVC_UIM ||
-		    c->a == QMI_SVC_NAS || c->a == QMI_SVC_WDS) {
+		    c->a == QMI_SVC_NAS || c->a == QMI_SVC_WDS || c->a == QMI_SVC_IPA) {
 			cell_on_new_server(c->a, c->c, c->d);
 		}
 		break;
@@ -3326,6 +3415,9 @@ wlan_rx_one(void)
 			if (!g_open_sent) {
 				wlan_glink_open();
 			}
+		} else {
+			/* 0749: ACK secondary MPSS channels (glink_ssr, DS, DATA*, apr_*) so modem tasks don't block */
+			wlan_glink_cmd(CMD_OPEN_ACK, m.p1, 0);
 		}
 		break;
 	}
