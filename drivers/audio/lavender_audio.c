@@ -2553,6 +2553,168 @@ audio_glink_apr(void)
  * F5: AFE INT4_MI2S_RX. SET_PARAM_V2 carries the I2S configuration (48 kHz,
  * 16-bit, SD0, stereo, internal WS), then DEVICE_START starts the port.
  */
+
+/*
+ * 0748: 1:1 LineageOS 20 (longcheer-sdm660-base.dtsi + pinctrl-sdm660.c):
+ * Redmi Note 7 (lavender) disables WSA881x and routes the bottom speaker via
+ * PRI_MI2S_RX to an external SmartPA on i2c_6 (GPIO 22 SDA / GPIO 23 SCL,
+ * CENTER tile 0x03500000; reset on GPIO 77, NORTH tile 0x03900000).
+ * Probe 0x4c (TAS2557), 0x34 (TFA98xx), and 0x3a (MAX98927) via TLMM I2C.
+ */
+#define LAV_TLMM_GPIO22_PA  0x03516000u
+#define LAV_TLMM_GPIO23_PA  0x03517000u
+#define LAV_TLMM_GPIO77_PA  0x0394d000u
+#define LAV_TLMM_OE         (1u << 9)
+#define LAV_TLMM_OUT        (1u << 1)
+#define LAV_TLMM_IN         (1u << 0)
+
+static void
+spa_scl(vm_offset_t scl, int high)
+{
+	uint32_t cfg = audio_rd(scl, 0x000u);
+	if (high) {
+		audio_wr(scl, 0x000u, cfg & ~LAV_TLMM_OE);
+	} else {
+		audio_wr(scl, 0x004u, 0u);
+		audio_wr(scl, 0x000u, cfg | LAV_TLMM_OE);
+	}
+	delay(10);
+}
+
+static void
+spa_sda(vm_offset_t sda, int high)
+{
+	uint32_t cfg = audio_rd(sda, 0x000u);
+	if (high) {
+		audio_wr(sda, 0x000u, cfg & ~LAV_TLMM_OE);
+	} else {
+		audio_wr(sda, 0x004u, 0u);
+		audio_wr(sda, 0x000u, cfg | LAV_TLMM_OE);
+	}
+	delay(10);
+}
+
+static int
+spa_sda_rd(vm_offset_t sda)
+{
+	return (int)(audio_rd(sda, 0x004u) & LAV_TLMM_IN);
+}
+
+static void
+spa_start(vm_offset_t sda, vm_offset_t scl)
+{
+	spa_sda(sda, 1);
+	spa_scl(scl, 1);
+	spa_sda(sda, 0);
+	spa_scl(scl, 0);
+}
+
+static void
+spa_stop(vm_offset_t sda, vm_offset_t scl)
+{
+	spa_sda(sda, 0);
+	spa_scl(scl, 1);
+	spa_sda(sda, 1);
+}
+
+static int
+spa_tx_byte(vm_offset_t sda, vm_offset_t scl, uint8_t b)
+{
+	int i, ack;
+	for (i = 7; i >= 0; i--) {
+		spa_sda(sda, (b >> i) & 1);
+		spa_scl(scl, 1);
+		spa_scl(scl, 0);
+	}
+	spa_sda(sda, 1);
+	spa_scl(scl, 1);
+	ack = (spa_sda_rd(sda) == 0);
+	spa_scl(scl, 0);
+	return ack;
+}
+
+static uint8_t
+spa_rx_byte(vm_offset_t sda, vm_offset_t scl, int send_ack)
+{
+	uint8_t v = 0;
+	int i;
+	spa_sda(sda, 1);
+	for (i = 7; i >= 0; i--) {
+		spa_scl(scl, 1);
+		if (spa_sda_rd(sda)) {
+			v |= (uint8_t)(1u << i);
+		}
+		spa_scl(scl, 0);
+	}
+	spa_sda(sda, send_ack ? 0 : 1);
+	spa_scl(scl, 1);
+	spa_scl(scl, 0);
+	spa_sda(sda, 1);
+	return v;
+}
+
+static int
+spa_i2c_read_reg(vm_offset_t sda, vm_offset_t scl, uint8_t addr7, uint8_t reg, uint8_t *out)
+{
+	spa_start(sda, scl);
+	if (!spa_tx_byte(sda, scl, (uint8_t)((addr7 << 1) | 0u))) {
+		spa_stop(sda, scl);
+		return 0;
+	}
+	if (!spa_tx_byte(sda, scl, reg)) {
+		spa_stop(sda, scl);
+		return 0;
+	}
+	spa_start(sda, scl);
+	if (!spa_tx_byte(sda, scl, (uint8_t)((addr7 << 1) | 1u))) {
+		spa_stop(sda, scl);
+		return 0;
+	}
+	*out = spa_rx_byte(sda, scl, 0);
+	spa_stop(sda, scl);
+	return 1;
+}
+
+static void
+audio_smartpa_probe(void)
+{
+	vm_offset_t sda = ml_io_map(LAV_TLMM_GPIO22_PA, 0x1000u);
+	vm_offset_t scl = ml_io_map(LAV_TLMM_GPIO23_PA, 0x1000u);
+	vm_offset_t rst = ml_io_map(LAV_TLMM_GPIO77_PA, 0x1000u);
+	uint32_t old_sda, old_scl;
+	uint8_t tas_id = 0xff, tfa_id = 0xff, max_id = 0xff;
+	int tas_ok = 0, tfa_ok = 0, max_ok = 0;
+
+	if (sda == 0 || scl == 0 || rst == 0) {
+		printf("SWEET AUDIO: SmartPA i2c_6 map failed\n");
+		return;
+	}
+	/* Release SmartPA reset on TLMM GPIO 77 (low 5ms -> high 15ms) */
+	audio_wr(rst, 0x000u, LAV_TLMM_OE | (3u << 6)); /* GPIO func0, 8mA, OE */
+	audio_wr(rst, 0x004u, 0u);
+	audio_wait(5);
+	audio_wr(rst, 0x004u, LAV_TLMM_OUT);
+	audio_wait(15);
+
+	/* Save & configure GPIO 22/23 as GPIO func0 with pull-up for open-drain I2C */
+	old_sda = audio_rd(sda, 0x000u);
+	old_scl = audio_rd(scl, 0x000u);
+	audio_wr(sda, 0x000u, 0x00000003u); /* func0, pull-up, OE=0 */
+	audio_wr(scl, 0x000u, 0x00000003u);
+	delay(20);
+
+	tas_ok = spa_i2c_read_reg(sda, scl, 0x4cu, 0x7du, &tas_id);
+	tfa_ok = spa_i2c_read_reg(sda, scl, 0x34u, 0x03u, &tfa_id);
+	max_ok = spa_i2c_read_reg(sda, scl, 0x3au, 0xffu, &max_id);
+
+	/* Restore GPIO 22/23 mux */
+	audio_wr(sda, 0x000u, old_sda);
+	audio_wr(scl, 0x000u, old_scl);
+
+	printf("SWEET AUDIO: SmartPA i2c_6 probe (GPIO77=1): tas2557(0x4c)=%d:%02x tfa98xx(0x34)=%d:%02x max98927(0x3a)=%d:%02x\n",
+	    tas_ok, tas_id, tfa_ok, tfa_id, max_ok, max_id);
+}
+
 static void
 audio_afe_port(void)
 {
@@ -3731,6 +3893,7 @@ lavender_audio_thread(__unused void *arg, __unused wait_result_t wr)
 		audio_pm660l_write();
 	}
 	if (audio_step >= 10) {
+		audio_smartpa_probe();
 		audio_afe_port();
 	}
 	if (audio_step >= 11) {

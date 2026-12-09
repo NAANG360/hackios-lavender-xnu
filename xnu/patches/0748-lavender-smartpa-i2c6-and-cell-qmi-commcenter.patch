@@ -1,0 +1,530 @@
+From: NAANG360 <79069568+NAANG360@users.noreply.github.com>
+Subject: [PATCH 0748] lavender: Redmi Note 7 SmartPA i2c_6 probe + Cellular QMI (DMS/UIM/NAS/WDS) & /dev/lavender-cell CommCenter bridge
+
+1. Audio (lavender-specific, LineageOS 20 longcheer-sdm660-base.dtsi +
+   pinctrl-sdm660.c): Release SmartPA reset on TLMM GPIO 77 (NORTH tile
+   0x0394d000) and probe i2c_6 (GPIO 22 SDA 0x03516000 / GPIO 23 SCL
+   0x03517000) for TAS2557 (0x4c), TFA98xx (0x34), and MAX98927 (0x3a)
+   to identify the board's exact external bottom-speaker PA.
+2. Cellular Stage 1 + CommCenter Translator Bridge (drivers/wifi/lavender_wlan.c):
+   Capture MPSS QMI services DMS (0x02), UIM (0x0b), NAS (0x03), and WDS
+   (0x01) on QRTR_TYPE_NEW_SERVER, run live Qualcomm QMI queries for
+   manufacturer/model/IMEI, SIM card status, serving system/PLMN/carrier,
+   and RSSI, and expose /dev/lavender-cell as an AT-to-QMI translator
+   bridge for iOS CommCenter.
+---
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -2553,6 +2553,168 @@
+  * F5: AFE INT4_MI2S_RX. SET_PARAM_V2 carries the I2S configuration (48 kHz,
+  * 16-bit, SD0, stereo, internal WS), then DEVICE_START starts the port.
+  */
++
++/*
++ * 0748: 1:1 LineageOS 20 (longcheer-sdm660-base.dtsi + pinctrl-sdm660.c):
++ * Redmi Note 7 (lavender) disables WSA881x and routes the bottom speaker via
++ * PRI_MI2S_RX to an external SmartPA on i2c_6 (GPIO 22 SDA / GPIO 23 SCL,
++ * CENTER tile 0x03500000; reset on GPIO 77, NORTH tile 0x03900000).
++ * Probe 0x4c (TAS2557), 0x34 (TFA98xx), and 0x3a (MAX98927) via TLMM I2C.
++ */
++#define LAV_TLMM_GPIO22_PA  0x03516000u
++#define LAV_TLMM_GPIO23_PA  0x03517000u
++#define LAV_TLMM_GPIO77_PA  0x0394d000u
++#define LAV_TLMM_OE         (1u << 9)
++#define LAV_TLMM_OUT        (1u << 1)
++#define LAV_TLMM_IN         (1u << 0)
++
++static void
++spa_scl(vm_offset_t scl, int high)
++{
++	uint32_t cfg = audio_rd(scl, 0x000u);
++	if (high) {
++		audio_wr(scl, 0x000u, cfg & ~LAV_TLMM_OE);
++	} else {
++		audio_wr(scl, 0x004u, 0u);
++		audio_wr(scl, 0x000u, cfg | LAV_TLMM_OE);
++	}
++	delay(10);
++}
++
++static void
++spa_sda(vm_offset_t sda, int high)
++{
++	uint32_t cfg = audio_rd(sda, 0x000u);
++	if (high) {
++		audio_wr(sda, 0x000u, cfg & ~LAV_TLMM_OE);
++	} else {
++		audio_wr(sda, 0x004u, 0u);
++		audio_wr(sda, 0x000u, cfg | LAV_TLMM_OE);
++	}
++	delay(10);
++}
++
++static int
++spa_sda_rd(vm_offset_t sda)
++{
++	return (int)(audio_rd(sda, 0x004u) & LAV_TLMM_IN);
++}
++
++static void
++spa_start(vm_offset_t sda, vm_offset_t scl)
++{
++	spa_sda(sda, 1);
++	spa_scl(scl, 1);
++	spa_sda(sda, 0);
++	spa_scl(scl, 0);
++}
++
++static void
++spa_stop(vm_offset_t sda, vm_offset_t scl)
++{
++	spa_sda(sda, 0);
++	spa_scl(scl, 1);
++	spa_sda(sda, 1);
++}
++
++static int
++spa_tx_byte(vm_offset_t sda, vm_offset_t scl, uint8_t b)
++{
++	int i, ack;
++	for (i = 7; i >= 0; i--) {
++		spa_sda(sda, (b >> i) & 1);
++		spa_scl(scl, 1);
++		spa_scl(scl, 0);
++	}
++	spa_sda(sda, 1);
++	spa_scl(scl, 1);
++	ack = (spa_sda_rd(sda) == 0);
++	spa_scl(scl, 0);
++	return ack;
++}
++
++static uint8_t
++spa_rx_byte(vm_offset_t sda, vm_offset_t scl, int send_ack)
++{
++	uint8_t v = 0;
++	int i;
++	spa_sda(sda, 1);
++	for (i = 7; i >= 0; i--) {
++		spa_scl(scl, 1);
++		if (spa_sda_rd(sda)) {
++			v |= (uint8_t)(1u << i);
++		}
++		spa_scl(scl, 0);
++	}
++	spa_sda(sda, send_ack ? 0 : 1);
++	spa_scl(scl, 1);
++	spa_scl(scl, 0);
++	spa_sda(sda, 1);
++	return v;
++}
++
++static int
++spa_i2c_read_reg(vm_offset_t sda, vm_offset_t scl, uint8_t addr7, uint8_t reg, uint8_t *out)
++{
++	spa_start(sda, scl);
++	if (!spa_tx_byte(sda, scl, (uint8_t)((addr7 << 1) | 0u))) {
++		spa_stop(sda, scl);
++		return 0;
++	}
++	if (!spa_tx_byte(sda, scl, reg)) {
++		spa_stop(sda, scl);
++		return 0;
++	}
++	spa_start(sda, scl);
++	if (!spa_tx_byte(sda, scl, (uint8_t)((addr7 << 1) | 1u))) {
++		spa_stop(sda, scl);
++		return 0;
++	}
++	*out = spa_rx_byte(sda, scl, 0);
++	spa_stop(sda, scl);
++	return 1;
++}
++
++static void
++audio_smartpa_probe(void)
++{
++	vm_offset_t sda = ml_io_map(LAV_TLMM_GPIO22_PA, 0x1000u);
++	vm_offset_t scl = ml_io_map(LAV_TLMM_GPIO23_PA, 0x1000u);
++	vm_offset_t rst = ml_io_map(LAV_TLMM_GPIO77_PA, 0x1000u);
++	uint32_t old_sda, old_scl;
++	uint8_t tas_id = 0xff, tfa_id = 0xff, max_id = 0xff;
++	int tas_ok = 0, tfa_ok = 0, max_ok = 0;
++
++	if (sda == 0 || scl == 0 || rst == 0) {
++		printf("SWEET AUDIO: SmartPA i2c_6 map failed\n");
++		return;
++	}
++	/* Release SmartPA reset on TLMM GPIO 77 (low 5ms -> high 15ms) */
++	audio_wr(rst, 0x000u, LAV_TLMM_OE | (3u << 6)); /* GPIO func0, 8mA, OE */
++	audio_wr(rst, 0x004u, 0u);
++	audio_wait(5);
++	audio_wr(rst, 0x004u, LAV_TLMM_OUT);
++	audio_wait(15);
++
++	/* Save & configure GPIO 22/23 as GPIO func0 with pull-up for open-drain I2C */
++	old_sda = audio_rd(sda, 0x000u);
++	old_scl = audio_rd(scl, 0x000u);
++	audio_wr(sda, 0x000u, 0x00000003u); /* func0, pull-up, OE=0 */
++	audio_wr(scl, 0x000u, 0x00000003u);
++	delay(20);
++
++	tas_ok = spa_i2c_read_reg(sda, scl, 0x4cu, 0x7du, &tas_id);
++	tfa_ok = spa_i2c_read_reg(sda, scl, 0x34u, 0x03u, &tfa_id);
++	max_ok = spa_i2c_read_reg(sda, scl, 0x3au, 0xffu, &max_id);
++
++	/* Restore GPIO 22/23 mux */
++	audio_wr(sda, 0x000u, old_sda);
++	audio_wr(scl, 0x000u, old_scl);
++
++	printf("SWEET AUDIO: SmartPA i2c_6 probe (GPIO77=1): tas2557(0x4c)=%d:%02x tfa98xx(0x34)=%d:%02x max98927(0x3a)=%d:%02x\n",
++	    tas_ok, tas_id, tfa_ok, tfa_id, max_ok, max_id);
++}
++
+ static void
+ audio_afe_port(void)
+ {
+@@ -3731,6 +3893,7 @@
+ 		audio_pm660l_write();
+ 	}
+ 	if (audio_step >= 10) {
++		audio_smartpa_probe();
+ 		audio_afe_port();
+ 	}
+ 	if (audio_step >= 11) {
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -53,6 +53,9 @@
+ #include <vm/memory_types.h>
+ #include <pexpert/pexpert.h>
+ #include <stdbool.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+ #include <arm/caches_internal.h>
+ #include <vm/vm_kern.h>
+@@ -2844,6 +2847,300 @@
+ 	    PORT_RMTFS);
+ }
+ 
++
++/* --- 0748: Cellular Stage 1 (QMI DMS/UIM/NAS/WDS) + /dev/lavender-cell ----
++ * Reuses the live MPSS QRTR/GLINK transport to query SIM, IMEI, carrier, and
++ * signal strength via standard 1:1 Qualcomm QMI services, and exposes a
++ * /dev/lavender-cell AT/QMI translator bridge for iOS CommCenter.
++ */
++#define QMI_SVC_WDS       0x01u
++#define QMI_SVC_DMS       0x02u
++#define QMI_SVC_NAS       0x03u
++#define QMI_SVC_UIM       0x0bu
++
++#define PORT_CELL_DMS     0x4010u
++#define PORT_CELL_UIM     0x4011u
++#define PORT_CELL_NAS     0x4012u
++#define PORT_CELL_WDS     0x4013u
++
++static struct {
++	uint32_t dms_node, dms_port;
++	uint32_t uim_node, uim_port;
++	uint32_t nas_node, nas_port;
++	uint32_t wds_node, wds_port;
++	uint16_t txn;
++	boolean_t cdev_ready;
++	char mfr[32];
++	char model[32];
++	char imei[32];
++	char carrier[48];
++	uint8_t sim_state;      /* 0=absent, 1=present, 2=error */
++	uint8_t reg_state;      /* 0=not reg, 1=registered */
++	uint16_t mcc, mnc;
++	int8_t rssi_dbm;
++	char at_reply[256];
++	uint32_t at_reply_len;
++} cell_st;
++
++static void
++cell_qmi_send_empty(uint32_t src_port, uint32_t node, uint32_t port, uint16_t msg_id)
++{
++	uint8_t pkt[7];
++	uint16_t txn = ++cell_st.txn;
++	uint16_t plen = 0;
++
++	if (port == 0) {
++		return;
++	}
++	pkt[0] = QMI_REQ;
++	memcpy(pkt + 1, &txn, 2);
++	memcpy(pkt + 3, &msg_id, 2);
++	memcpy(pkt + 5, &plen, 2);
++	(void)wlan_qrtr_send(QRTR_TYPE_DATA, src_port, node, port, pkt, sizeof(pkt));
++}
++
++static const uint8_t *
++cell_tlv_find(const uint8_t *d, uint32_t len, uint8_t want_type, uint16_t *out_len)
++{
++	uint32_t off = 7;
++
++	while (off + 3 <= len) {
++		uint8_t t = d[off];
++		uint16_t l;
++		memcpy(&l, d + off + 1, 2);
++		off += 3;
++		if (off + l > len) {
++			break;
++		}
++		if (t == want_type) {
++			*out_len = l;
++			return d + off;
++		}
++		off += l;
++	}
++	return NULL;
++}
++
++static void
++cell_copy_str(char *dst, size_t dst_sz, const uint8_t *src, uint16_t src_len)
++{
++	size_t n = src_len < (dst_sz - 1) ? src_len : (dst_sz - 1);
++	memcpy(dst, src, n);
++	dst[n] = '\0';
++}
++
++static void
++cell_qmi_rx(uint32_t dst_port, const uint8_t *d, uint32_t len)
++{
++	uint16_t msg_id, tlen = 0;
++	const uint8_t *v;
++
++	if (len < 7) {
++		return;
++	}
++	memcpy(&msg_id, d + 3, 2);
++
++	if (dst_port == PORT_CELL_DMS) {
++		if (msg_id == 0x0021u && (v = cell_tlv_find(d, len, 0x01u, &tlen)) != NULL) {
++			cell_copy_str(cell_st.mfr, sizeof(cell_st.mfr), v, tlen);
++			printf("SWEET CELL: DMS mfr=%s\n", cell_st.mfr);
++		} else if (msg_id == 0x0022u && (v = cell_tlv_find(d, len, 0x01u, &tlen)) != NULL) {
++			cell_copy_str(cell_st.model, sizeof(cell_st.model), v, tlen);
++			printf("SWEET CELL: DMS model=%s\n", cell_st.model);
++		} else if (msg_id == 0x0025u && (v = cell_tlv_find(d, len, 0x11u, &tlen)) != NULL) {
++			cell_copy_str(cell_st.imei, sizeof(cell_st.imei), v, tlen);
++			printf("SWEET CELL: DMS imei=%s\n", cell_st.imei);
++		}
++	} else if (dst_port == PORT_CELL_UIM) {
++		if (msg_id == 0x002fu && (v = cell_tlv_find(d, len, 0x10u, &tlen)) != NULL && tlen >= 9) {
++			/* TLV 0x10: u16 gw_pri, u16 1x_pri, u16 gw_sec, u16 1x_sec, u8 num_cards, card[0].state */
++			uint8_t ncards = v[8];
++			cell_st.sim_state = (ncards > 0 && tlen >= 10) ? v[9] : 0;
++			printf("SWEET CELL: UIM cards=%u slot0_state=%u (1=present)\n",
++			    ncards, cell_st.sim_state);
++		}
++	} else if (dst_port == PORT_CELL_NAS) {
++		if (msg_id == 0x0024u) {
++			if ((v = cell_tlv_find(d, len, 0x01u, &tlen)) != NULL && tlen >= 1) {
++				cell_st.reg_state = v[0];
++			}
++			if ((v = cell_tlv_find(d, len, 0x12u, &tlen)) != NULL && tlen >= 5) {
++				memcpy(&cell_st.mcc, v, 2);
++				memcpy(&cell_st.mnc, v + 2, 2);
++				uint8_t dlen = v[4];
++				if ((uint16_t)(5 + dlen) <= tlen) {
++					cell_copy_str(cell_st.carrier, sizeof(cell_st.carrier), v + 5, dlen);
++				}
++			}
++			printf("SWEET CELL: NAS reg=%u plmn=%u-%u carrier=%s\n",
++			    cell_st.reg_state, cell_st.mcc, cell_st.mnc,
++			    cell_st.carrier[0] ? cell_st.carrier : "(none)");
++		} else if (msg_id == 0x0020u && (v = cell_tlv_find(d, len, 0x01u, &tlen)) != NULL && tlen >= 1) {
++			cell_st.rssi_dbm = (int8_t)v[0];
++			printf("SWEET CELL: NAS rssi=%d dBm\n", (int)cell_st.rssi_dbm);
++		}
++	}
++}
++
++static int
++cell_cdev_open(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p __unused)
++{
++	return 0;
++}
++
++static int
++cell_cdev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p __unused)
++{
++	return 0;
++}
++
++static int
++cell_cdev_read(dev_t dev __unused, struct uio *uio, int ioflag __unused)
++{
++	char buf[256];
++	int n;
++
++	if (cell_st.at_reply_len > 0) {
++		uint32_t take = cell_st.at_reply_len;
++		if ((user_ssize_t)take > uio_resid(uio)) {
++			take = (uint32_t)uio_resid(uio);
++		}
++		cell_st.at_reply_len = 0;
++		return uiomove(cell_st.at_reply, (int)take, uio);
++	}
++	n = snprintf(buf, sizeof(buf),
++	    "DMS=%u:%x UIM=%u:%x NAS=%u:%x WDS=%u:%x SIM=%u REG=%u PLMN=%u-%u CARRIER=%s RSSI=%d IMEI=%s\n",
++	    cell_st.dms_node, cell_st.dms_port, cell_st.uim_node, cell_st.uim_port,
++	    cell_st.nas_node, cell_st.nas_port, cell_st.wds_node, cell_st.wds_port,
++	    cell_st.sim_state, cell_st.reg_state, cell_st.mcc, cell_st.mnc,
++	    cell_st.carrier[0] ? cell_st.carrier : "NONE", (int)cell_st.rssi_dbm,
++	    cell_st.imei[0] ? cell_st.imei : "UNKNOWN");
++	if (n < 0) {
++		return 0;
++	}
++	if ((user_ssize_t)n > uio_resid(uio)) {
++		n = (int)uio_resid(uio);
++	}
++	return uiomove(buf, n, uio);
++}
++
++static int
++cell_cdev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
++{
++	char cmd[128];
++	int n = (int)uio_resid(uio);
++	int err;
++
++	if (n <= 0) {
++		return 0;
++	}
++	if (n >= (int)sizeof(cmd)) {
++		n = (int)sizeof(cmd) - 1;
++	}
++	err = uiomove(cmd, n, uio);
++	if (err != 0) {
++		return err;
++	}
++	cmd[n] = '\0';
++
++	/* CommCenter AT-to-QMI translator */
++	if (strncmp(cmd, "AT+CGMI", 7) == 0) {
++		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
++		    "\r\n%s\r\n\r\nOK\r\n", cell_st.mfr[0] ? cell_st.mfr : "Qualcomm");
++	} else if (strncmp(cmd, "AT+CGMM", 7) == 0) {
++		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
++		    "\r\n%s\r\n\r\nOK\r\n", cell_st.model[0] ? cell_st.model : "SDM660");
++	} else if (strncmp(cmd, "AT+CGSN", 7) == 0) {
++		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
++		    "\r\n%s\r\n\r\nOK\r\n", cell_st.imei[0] ? cell_st.imei : "000000000000000");
++	} else if (strncmp(cmd, "AT+CPIN?", 8) == 0) {
++		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
++		    "\r\n+CPIN: %s\r\n\r\nOK\r\n", cell_st.sim_state == 1 ? "READY" : "SIM NOT INSERTED");
++	} else if (strncmp(cmd, "AT+CSQ", 6) == 0) {
++		int csq = (cell_st.rssi_dbm < -113 || cell_st.rssi_dbm >= 0) ? 99 : ((int)cell_st.rssi_dbm + 113) / 2;
++		if (csq < 0) csq = 0;
++		if (csq > 31 && csq != 99) csq = 31;
++		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
++		    "\r\n+CSQ: %d,99\r\n\r\nOK\r\n", csq);
++	} else if (strncmp(cmd, "AT+CREG?", 8) == 0) {
++		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
++		    "\r\n+CREG: 0,%u\r\n\r\nOK\r\n", cell_st.reg_state == 1 ? 1u : 0u);
++	} else if (strncmp(cmd, "AT+COPS?", 8) == 0) {
++		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
++		    "\r\n+COPS: 0,0,\"%s\",7\r\n\r\nOK\r\n", cell_st.carrier[0] ? cell_st.carrier : "");
++	} else if (strncmp(cmd, "AT+POLL", 7) == 0) {
++		cell_qmi_send_empty(PORT_CELL_UIM, cell_st.uim_node, cell_st.uim_port, 0x002fu);
++		cell_qmi_send_empty(PORT_CELL_NAS, cell_st.nas_node, cell_st.nas_port, 0x0024u);
++		cell_qmi_send_empty(PORT_CELL_NAS, cell_st.nas_node, cell_st.nas_port, 0x0020u);
++		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply), "\r\nOK\r\n");
++	} else {
++		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply), "\r\nOK\r\n");
++	}
++	return 0;
++}
++
++static struct cdevsw cell_cdevsw = {
++	.d_open     = cell_cdev_open,
++	.d_close    = cell_cdev_close,
++	.d_read     = cell_cdev_read,
++	.d_write    = cell_cdev_write,
++	.d_ioctl    = eno_ioctl,
++	.d_stop     = eno_stop,
++	.d_reset    = eno_reset,
++	.d_ttys     = NULL,
++	.d_select   = eno_select,
++	.d_mmap     = eno_mmap,
++	.d_strategy = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type     = D_TTY,
++};
++
++static void
++cell_cdev_init_once(void)
++{
++	int maj;
++	if (cell_st.cdev_ready) {
++		return;
++	}
++	maj = cdevsw_add(-1, &cell_cdevsw);
++	if (maj >= 0) {
++		(void)devfs_make_node(makedev(maj, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL,
++		    0666, "lavender-cell");
++		cell_st.cdev_ready = TRUE;
++		printf("SWEET CELL: /dev/lavender-cell CommCenter AT/QMI bridge ready (major %d)\n", maj);
++	}
++}
++
++static void
++cell_on_new_server(uint32_t svc, uint32_t node, uint32_t port)
++{
++	cell_cdev_init_once();
++	if (svc == QMI_SVC_DMS && cell_st.dms_port == 0) {
++		cell_st.dms_node = node;
++		cell_st.dms_port = port;
++		printf("SWEET CELL: *** DMS 0x02 up at %u:%x — querying mfr/model/IMEI ***\n", node, port);
++		cell_qmi_send_empty(PORT_CELL_DMS, node, port, 0x0021u);
++		cell_qmi_send_empty(PORT_CELL_DMS, node, port, 0x0022u);
++		cell_qmi_send_empty(PORT_CELL_DMS, node, port, 0x0025u);
++	} else if (svc == QMI_SVC_UIM && cell_st.uim_port == 0) {
++		cell_st.uim_node = node;
++		cell_st.uim_port = port;
++		printf("SWEET CELL: *** UIM 0x0b up at %u:%x — querying SIM card status ***\n", node, port);
++		cell_qmi_send_empty(PORT_CELL_UIM, node, port, 0x002fu);
++	} else if (svc == QMI_SVC_NAS && cell_st.nas_port == 0) {
++		cell_st.nas_node = node;
++		cell_st.nas_port = port;
++		printf("SWEET CELL: *** NAS 0x03 up at %u:%x — querying serving system + RSSI ***\n", node, port);
++		cell_qmi_send_empty(PORT_CELL_NAS, node, port, 0x0024u);
++		cell_qmi_send_empty(PORT_CELL_NAS, node, port, 0x0020u);
++	} else if (svc == QMI_SVC_WDS && cell_st.wds_port == 0) {
++		cell_st.wds_node = node;
++		cell_st.wds_port = port;
++		printf("SWEET CELL: *** WDS 0x01 up at %u:%x (LTE data ready) ***\n", node, port);
++	}
++}
++
+ static boolean_t
+ wlan_svc_rx(uint32_t src_node, uint32_t src_port, uint32_t dst_port,
+     const uint8_t *d, uint32_t len)
+@@ -2856,6 +3153,10 @@
+ 	}
+ 	if (dst_port == PORT_WLFW) {
+ 		wlfw_rx(src_node, src_port, d, len);
++		return TRUE;
++	}
++	if (dst_port >= PORT_CELL_DMS && dst_port <= PORT_CELL_WDS) {
++		cell_qmi_rx(dst_port, d, len);
+ 		return TRUE;
+ 	}
+ 	if (dst_port == PORT_TFTP) {
+@@ -2942,6 +3243,9 @@
+ 			    "%x ***\n", c->c, c->d);
+ 			q_wlfw_seen = TRUE;
+ 			wlfw_start(c->c, c->d);
++		} else if (c->a == QMI_SVC_DMS || c->a == QMI_SVC_UIM ||
++		    c->a == QMI_SVC_NAS || c->a == QMI_SVC_WDS) {
++			cell_on_new_server(c->a, c->c, c->d);
+ 		}
+ 		break;
+ 	case QRTR_TYPE_DATA:
