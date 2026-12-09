@@ -3226,9 +3226,14 @@ cell_on_new_server(uint32_t svc, uint32_t node, uint32_t port)
 	} else if (svc == QMI_SVC_IPA && cell_st.ipa_port == 0) {
 		cell_st.ipa_node = node;
 		cell_st.ipa_port = port;
-		printf("SWEET CELL: *** IPA 0x31 up at %u:%x — sending IPA_IND_REG + INIT_MODEM ***\n", node, port);
+		printf("SWEET CELL: *** IPA 0x31 up at %u:%x — sending IPA_IND_REG (skipping empty INIT_MODEM) ***\n", node, port);
+		/*
+		 * 0753: Only send IPA_IND_REG (0x0020). Sending an empty INIT_MODEM
+		 * (0x0021) without platform_type=MSM_ARCH(2) and IPA SRAM tables
+		 * triggers MPSS SSR "IPA Assert: Invalid Platform Type 0", killing
+		 * WLFW (Wi-Fi) and all cellular QMI services before bring-up.
+		 */
 		cell_qmi_send_empty(PORT_CELL_IPA, node, port, 0x0020u);
-		cell_qmi_send_empty(PORT_CELL_IPA, node, port, 0x0021u);
 	}
 }
 
