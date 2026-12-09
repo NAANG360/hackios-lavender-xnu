@@ -134,7 +134,7 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 #define LPASS_CODEC_PA      0x152c0000u
 #define LPASS_CODEC_SIZE    0x00002000u
 #define LPASS_PINCTRL_PA    0x15070000u
-#define LPASS_PINCTRL_SIZE  0x00001000u
+#define LPASS_PINCTRL_SIZE  0x00010000u
 #define LPASS_MCLK_PA       0x15020000u
 #define LPASS_MCLK_SIZE     0x00001000u
 #define LPASS_AVTIMER_PA    0x150f7000u
@@ -457,6 +457,22 @@ static void
 audio_wr(vm_offset_t base, uint32_t off, uint32_t val)
 {
 	*(volatile uint32_t *)(base + off) = val;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static inline uint8_t
+audio_rd8(vm_offset_t base, uint32_t off)
+{
+	uint8_t v = *(volatile uint8_t *)(base + off);
+
+	__asm__ volatile("dsb ld" ::: "memory");
+	return v;
+}
+
+static void
+audio_wr8(vm_offset_t base, uint32_t off, uint8_t val)
+{
+	*(volatile uint8_t *)(base + off) = val;
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
@@ -2602,8 +2618,8 @@ audio_afe_port(void)
 		clk_pkt.clk.version = 1;
 		clk_pkt.clk.id = AFE_CLK_INT_MCLK_0;
 		clk_pkt.clk.hz = 9600000;
-		clk_pkt.clk.attribute = 4; /* INVERT_COUPLE_NO */
-		clk_pkt.clk.root = 0;
+		clk_pkt.clk.attribute = 1; /* Q6AFE_LPASS_CLK_ATTRIBUTE_COUPLE_NO (sdm660-internal.c) */
+		clk_pkt.clk.root = 0;      /* Q6AFE_LPASS_CLK_ROOT_DEFAULT */
 		clk_pkt.clk.enable = 1;
 		(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_SVC_CMD_SET_PARAM,
 		    &clk_pkt, sizeof(clk_pkt), 41);
@@ -2611,29 +2627,55 @@ audio_afe_port(void)
 			while (glink_rx_one()) {}
 			audio_wait(10);
 		}
-		printf("SWEET AUDIO: AFE INT0_MI2S_RX dig_cdc_clk + INT_MCLK_0 sent\n");
+		printf("SWEET AUDIO: AFE INT0_MI2S_RX dig_cdc_clk + INT_MCLK_0 (attr=1) sent\n");
 		/*
-		 * 0746: 1:1 Linux msm8916-wcd-digital.c (0x152c0000): now that the ADSP
-		 * enabled dig_cdc_clk (9.6 MHz) and INT_MCLK_0, configure the internal
-		 * digital codec RX3 speaker path (I2S RX0 -> RX3 interpolator -> PDM).
+		 * 0747: 1:1 LineageOS 20 sdm660-lpi.dtsi + pinctrl-lpi.c:
+		 * Activate cdc_pdm_gpios_active (gpio18,19,21,23,25: func1, 8mA, output-high)
+		 * and cdc_pdm_2_gpios_active (gpio20: func1, 8mA) at LPI TLMM 0x15070000.
+		 */
+		if (pinctrl != 0) {
+			static const uint32_t pdm_out_offs[] = {
+				0x8000u, 0x8010u, 0x8030u, 0x8050u, 0x8070u
+			};
+			for (uint32_t k = 0; k < 5; k++) {
+				audio_wr(pinctrl, pdm_out_offs[k] + 0x00u, 0x000002c4u);
+				audio_wr(pinctrl, pdm_out_offs[k] + 0x04u, 0x00000002u);
+			}
+			audio_wr(pinctrl, 0x8020u + 0x00u, 0x000000c4u);
+			audio_wr(pinctrl, 0x8020u + 0x04u, 0x00000000u);
+			printf("SWEET AUDIO: LPI PDM pinctrl active: g18=%03x g19=%03x g20=%03x g21=%03x g23=%03x g25=%03x\n",
+			    audio_rd(pinctrl, 0x8000u), audio_rd(pinctrl, 0x8010u),
+			    audio_rd(pinctrl, 0x8020u), audio_rd(pinctrl, 0x8030u),
+			    audio_rd(pinctrl, 0x8050u), audio_rd(pinctrl, 0x8070u));
+		}
+		/*
+		 * 0747: 1:1 LineageOS 20 msm-digital-cdc.c (0x152c0000, regmap val_bits=8):
+		 * Use 8-bit MMIO (audio_wr8/audio_rd8) to avoid bus fault on byte-wide
+		 * digital codec registers, and program the full RX3 speaker path.
 		 */
 		if (codec != 0) {
-			audio_wr(codec, 0x0a4, 0x01); /* TOP_CTL: 9.6 MHz digital MCLK */
-			audio_wr(codec, 0x024, 0x01); /* CLK_MCLK_CTL: MCLK_EN */
-			audio_wr(codec, 0x028, 0x03); /* CLK_PDM_CTL: PDM_EN | PDM_CLK_SEL_FB */
-			audio_wr(codec, 0x00c, 0x23); /* CLK_RX_I2S_CTL: 16-bit | 48 kHz */
-			audio_wr(codec, 0x198, 0x03); /* CONN_RX3_B1_CTL: RX3 MIX1 INP1 = RX1 */
-			audio_wr(codec, 0x020, 0x04); /* CLK_RX_B1_CTL: RX3_CLK_EN */
-			audio_wr(codec, 0x094, 0x00); /* RX3_B6_CTL: unmute RX3 */
-			audio_wr(codec, 0x09c, 0x00); /* RX3_VOL_CTL_B2_CTL: 0 dB */
+			uint8_t pre_top = audio_rd8(codec, 0x0a4);
+			uint8_t pre_i2s = audio_rd8(codec, 0x00c);
+			printf("SWEET AUDIO: LPASS digital codec pre-read: top=%02x i2s=%02x\n",
+			    pre_top, pre_i2s);
+			audio_wr8(codec, 0x028, 0x03); /* CLK_PDM_CTL: PDM_EN | PDM_CLK_SEL_FB */
+			audio_wr8(codec, 0x0a4, 0x01); /* TOP_CTL: 9.6 MHz digital MCLK */
+			audio_wr8(codec, 0x024, 0x01); /* CLK_MCLK_CTL: MCLK_EN */
+			audio_wr8(codec, 0x00c, 0x23); /* CLK_RX_I2S_CTL: 16-bit | 48 kHz */
+			audio_wr8(codec, 0x050, 0x60); /* RX1_B5_CTL: 48 kHz interpolator rate */
+			audio_wr8(codec, 0x070, 0x60); /* RX2_B5_CTL: 48 kHz interpolator rate */
+			audio_wr8(codec, 0x198, 0x03); /* CONN_RX3_B1_CTL: RX3 MIX1 INP1 = RX1 */
+			audio_wr8(codec, 0x020, 0x04); /* CLK_RX_B1_CTL: RX3_CLK_EN */
+			audio_wr8(codec, 0x094, 0x00); /* RX3_B6_CTL: unmute RX3 */
+			audio_wr8(codec, 0x09c, 0x00); /* RX3_VOL_CTL_B2_CTL: 0 dB */
 			audio_wait(15);
-			audio_wr(codec, 0x09c, 0x00); /* re-apply gain after interpolator enable */
-			audio_wr(codec, 0x0a0, 0x01); /* TOP_GAIN_UPDATE */
+			audio_wr8(codec, 0x09c, 0x00); /* re-apply gain after interpolator enable */
+			audio_wr8(codec, 0x0a0, 0x01); /* TOP_GAIN_UPDATE */
 			printf("SWEET AUDIO: LPASS digital codec RX3 init: top=%02x mclk=%02x pdm=%02x i2s=%02x conn3=%02x rxclk=%02x mute=%02x vol=%02x\n",
-			    audio_rd(codec, 0x0a4) & 0xffu, audio_rd(codec, 0x024) & 0xffu,
-			    audio_rd(codec, 0x028) & 0xffu, audio_rd(codec, 0x00c) & 0xffu,
-			    audio_rd(codec, 0x198) & 0xffu, audio_rd(codec, 0x020) & 0xffu,
-			    audio_rd(codec, 0x094) & 0xffu, audio_rd(codec, 0x09c) & 0xffu);
+			    audio_rd8(codec, 0x0a4), audio_rd8(codec, 0x024),
+			    audio_rd8(codec, 0x028), audio_rd8(codec, 0x00c),
+			    audio_rd8(codec, 0x198), audio_rd8(codec, 0x020),
+			    audio_rd8(codec, 0x094), audio_rd8(codec, 0x09c));
 		}
 	}
 
