@@ -329,6 +329,8 @@ struct smp2p_entry {
  *   Playback: LPI_MI2S_RX_0 = INT0_MI2S_RX (0x102e), IBIT clk 0x10f
  *   Capture:  LPI_MI2S_TX_3 = INT3_MI2S_TX (0x1035), IBIT clk 0x112
  */
+#define AFE_CLK_PRI_MI2S_IBIT          0x00000100u
+#define AFE_PORT_PRI_MI2S_RX           0x1000u
 #define AFE_CLK_INT0_MI2S_IBIT         0x0000010fu
 #define AFE_PORT_INT0_MI2S_RX          0x102eu
 #define AFE_CLK_INT3_MI2S_IBIT         0x00000112u
@@ -2675,6 +2677,117 @@ spa_i2c_read_reg(vm_offset_t sda, vm_offset_t scl, uint8_t addr7, uint8_t reg, u
 	return 1;
 }
 
+static int audio_use_pri_mi2s = 0;
+
+static int
+spa_i2c_read_reg16(vm_offset_t sda, vm_offset_t scl, uint8_t addr7, uint16_t reg, uint8_t *out)
+{
+	spa_start(sda, scl);
+	if (!spa_tx_byte(sda, scl, (uint8_t)((addr7 << 1) | 0u)) ||
+	    !spa_tx_byte(sda, scl, (uint8_t)(reg >> 8)) ||
+	    !spa_tx_byte(sda, scl, (uint8_t)(reg & 0xffu))) {
+		spa_stop(sda, scl);
+		return 0;
+	}
+	spa_start(sda, scl);
+	if (!spa_tx_byte(sda, scl, (uint8_t)((addr7 << 1) | 1u))) {
+		spa_stop(sda, scl);
+		return 0;
+	}
+	*out = spa_rx_byte(sda, scl, 0);
+	spa_stop(sda, scl);
+	return 1;
+}
+
+static int
+spa_i2c_write_reg16(vm_offset_t sda, vm_offset_t scl, uint8_t addr7, uint16_t reg, uint8_t val)
+{
+	spa_start(sda, scl);
+	if (!spa_tx_byte(sda, scl, (uint8_t)((addr7 << 1) | 0u)) ||
+	    !spa_tx_byte(sda, scl, (uint8_t)(reg >> 8)) ||
+	    !spa_tx_byte(sda, scl, (uint8_t)(reg & 0xffu)) ||
+	    !spa_tx_byte(sda, scl, val)) {
+		spa_stop(sda, scl);
+		return 0;
+	}
+	spa_stop(sda, scl);
+	return 1;
+}
+
+/*
+ * 0750: 1:1 LineageOS 20 sound/soc/codecs/max98927.c + pinctrl-sdm660.c:
+ * Bring up the Redmi Note 7 Maxim MAX98927 SmartPA at 0x3a for 16-bit 48 kHz
+ * I2S loudspeaker playback on PRI_MI2S_RX (GPIO 12/13/14/15, NORTH tile).
+ */
+static void
+audio_pri_mi2s_pinctrl(void)
+{
+	static const struct { uint32_t pa; uint32_t func; } pins[] = {
+		{ 0x0390c000u, 2u }, /* GPIO 12: pri_mi2s SCK */
+		{ 0x0390d000u, 3u }, /* GPIO 13: pri_mi2s_ws WS */
+		{ 0x0390e000u, 3u }, /* GPIO 14: pri_mi2s SD0 */
+		{ 0x0390f000u, 3u }, /* GPIO 15: pri_mi2s SD1 */
+	};
+	unsigned i;
+
+	for (i = 0; i < 4; i++) {
+		vm_offset_t v = ml_io_map(pins[i].pa, 0x1000u);
+		if (v != 0) {
+			audio_wr(v, 0x000u, (pins[i].func << 2) | (3u << 6)); /* 8mA, no pull */
+		}
+	}
+	printf("SWEET AUDIO: PRI_MI2S TLMM pinctrl active (GPIO 12/13/14/15)\n");
+}
+
+static void
+audio_max98927_init(vm_offset_t sda, vm_offset_t scl)
+{
+	static const struct { uint16_t reg; uint8_t val; } seq[] = {
+		{ 0x001cu, 0xffu }, /* PCM_TX_HIZ_CTRL_A */
+		{ 0x001du, 0xffu }, /* PCM_TX_HIZ_CTRL_B */
+		{ 0x0018u, 0x03u }, /* PCM_RX_EN_A: CH0 + CH1 */
+		{ 0x0019u, 0x00u }, /* PCM_RX_EN_B */
+		{ 0x0020u, 0x40u }, /* PCM_MODE_CFG: 16-bit I2S */
+		{ 0x0021u, 0x00u }, /* PCM_MASTER_MODE: I2S slave */
+		{ 0x0022u, 0x02u }, /* PCM_CLK_SETUP: BSEL=2 (32*fs = 1.536 MHz) */
+		{ 0x0023u, 0x08u }, /* PCM_SR_SETUP1: 48 kHz */
+		{ 0x0024u, 0x88u }, /* PCM_SR_SETUP2: 48 kHz */
+		{ 0x0025u, 0x80u }, /* PCM_TO_SPK_MONOMIX_A: (L+R)/2 */
+		{ 0x0026u, 0x01u }, /* PCM_TO_SPK_MONOMIX_B */
+		{ 0x003bu, 0x00u }, /* SPK_SRC_SEL: PCM */
+		{ 0x0036u, 0x38u }, /* AMP_VOL_CTRL: +13 dB */
+		{ 0x003cu, 0x05u }, /* SPK_GAIN */
+		{ 0x0037u, 0x03u }, /* AMP_DSP_CFG: DC blocker */
+		{ 0x003fu, 0xf7u }, /* MEAS_DSP_CFG */
+		{ 0x0040u, 0x1cu }, /* BOOST_CTRL0 */
+		{ 0x0042u, 0x3eu }, /* BOOST_CTRL1 */
+		{ 0x0043u, 0x04u }, /* MEAS_ADC_CFG */
+		{ 0x0044u, 0x00u }, /* MEAS_ADC_BASE_MSB */
+		{ 0x0045u, 0x24u }, /* MEAS_ADC_BASE_LSB */
+		{ 0x007fu, 0x06u }, /* BROWNOUT_LVL4_AMP1_CTRL1 */
+		{ 0x0082u, 0x08u }, /* ENV_TRACK_VOUT_HEADROOM */
+		{ 0x0086u, 0x01u }, /* ENV_TRACK_CTRL */
+		{ 0x0087u, 0x10u }, /* ENV_TRACK_BOOST_VOUT_READ */
+		{ 0x003au, 0x01u }, /* AMP_EN */
+		{ 0x00ffu, 0x01u }, /* GLOBAL_SHDN: global enable */
+	};
+	uint8_t rev = 0xff;
+	unsigned i, ok = 0;
+
+	(void)spa_i2c_read_reg16(sda, scl, 0x3au, 0x01ffu, &rev);
+	(void)spa_i2c_write_reg16(sda, scl, 0x3au, 0x0100u, 0x01u); /* SOFT_RESET */
+	audio_wait(5);
+	for (i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+		ok += (unsigned)spa_i2c_write_reg16(sda, scl, 0x3au, seq[i].reg, seq[i].val);
+	}
+	printf("SWEET AUDIO: MAX98927 (0x3a) rev=0x%02x init %u/%lu writes OK -> routing PRI_MI2S_RX\n",
+	    rev, ok, (unsigned long)(sizeof(seq) / sizeof(seq[0])));
+	if (ok == sizeof(seq) / sizeof(seq[0])) {
+		audio_use_pri_mi2s = 1;
+		audio_pri_mi2s_pinctrl();
+	}
+}
+
 static void
 audio_smartpa_probe(void)
 {
@@ -2706,6 +2819,9 @@ audio_smartpa_probe(void)
 	tas_ok = spa_i2c_read_reg(sda, scl, 0x4cu, 0x7du, &tas_id);
 	tfa_ok = spa_i2c_read_reg(sda, scl, 0x34u, 0x03u, &tfa_id);
 	max_ok = spa_i2c_read_reg(sda, scl, 0x3au, 0xffu, &max_id);
+	if (max_ok) {
+		audio_max98927_init(sda, scl);
+	}
 
 	/* Restore GPIO 22/23 mux */
 	audio_wr(sda, 0x000u, old_sda);
@@ -2848,7 +2964,7 @@ audio_afe_port(void)
 	clk_pkt.param = AFE_PARAM_ID_CLOCK_SET;
 	clk_pkt.size = sizeof(clk_pkt.clk);
 	clk_pkt.clk.version = 1;
-	clk_pkt.clk.id = AFE_CLK_INT0_MI2S_IBIT;
+	clk_pkt.clk.id = audio_use_pri_mi2s ? AFE_CLK_PRI_MI2S_IBIT : AFE_CLK_INT0_MI2S_IBIT;
 	clk_pkt.clk.hz = 48000 * 16 * 2;
 	clk_pkt.clk.attribute = 4;      /* INVERT_COUPLE_NO */
 	clk_pkt.clk.root = 0;
@@ -2863,7 +2979,7 @@ audio_afe_port(void)
 	printf("SWEET AUDIO: AFE INT0_MI2S_RX clk 0x10f sent\n");
 
 	memset(&pkt, 0, sizeof(pkt));
-	pkt.port_id = AFE_PORT_INT0_MI2S_RX;
+	pkt.port_id = audio_use_pri_mi2s ? AFE_PORT_PRI_MI2S_RX : AFE_PORT_INT0_MI2S_RX;
 	pkt.module = AFE_MODULE_AUDIO_DEV_INTERFACE;
 	pkt.param = AFE_PARAM_ID_I2S_CONFIG;
 	pkt.size = sizeof(pkt.cfg);
@@ -2887,6 +3003,7 @@ audio_afe_port(void)
 	}
 	printf("SWEET AUDIO: AFE 0x102e I2S config sent (16-bit 48k SD0)\n");
 
+	start.port_id = audio_use_pri_mi2s ? AFE_PORT_PRI_MI2S_RX : AFE_PORT_INT0_MI2S_RX;
 	if (!glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_PORT_CMD_DEVICE_START,
 	    &start, sizeof(start), 4)) {
 		printf("SWEET AUDIO: AFE start not sent\n");
@@ -2924,7 +3041,7 @@ audio_adm_open(void)
 	audio_announce("ADM device open (COPP) for INT0_MI2S_RX 0x102e");
 	memset(&open, 0, sizeof(open));
 	open.mode = ADM_PATH_PLAYBACK;
-	open.endpoint1 = AFE_PORT_INT0_MI2S_RX;
+	open.endpoint1 = audio_use_pri_mi2s ? AFE_PORT_PRI_MI2S_RX : AFE_PORT_INT0_MI2S_RX;
 	open.endpoint2 = 0xffff;
 	open.topology = ADM_TOPOLOGY_NONE;
 	open.channels = 2;

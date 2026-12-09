@@ -3495,8 +3495,13 @@ wlan_rx_one(void)
 		break;
 	case CMD_RX_INTENT_REQ:
 		wlan_rx_advance(8);
-		wlan_glink_intents(1, MAX(m.p2, GLINK_INTENT_SIZE));
-		wlan_glink_cmd(CMD_RX_INTENT_REQ_ACK, GLINK_LCID, 1);
+		if (m.p1 == g_rcid) {
+			wlan_glink_intents(1, MAX(m.p2, GLINK_INTENT_SIZE));
+			wlan_glink_cmd(CMD_RX_INTENT_REQ_ACK, GLINK_LCID, 1);
+		} else {
+			/* 0750: reject intent req on unowned secondary channels cleanly */
+			wlan_glink_cmd(CMD_RX_INTENT_REQ_ACK, m.p1, 0);
+		}
 		break;
 	case CMD_RX_INTENT_REQ_ACK:
 		wlan_rx_advance(8);
