@@ -2966,7 +2966,7 @@ audio_afe_port(void)
 	clk_pkt.clk.version = 1;
 	clk_pkt.clk.id = audio_use_pri_mi2s ? AFE_CLK_PRI_MI2S_IBIT : AFE_CLK_INT0_MI2S_IBIT;
 	clk_pkt.clk.hz = 48000 * 16 * 2;
-	clk_pkt.clk.attribute = 4;      /* INVERT_COUPLE_NO */
+	clk_pkt.clk.attribute = audio_use_pri_mi2s ? 1u : 4u; /* 0754: COUPLE_NO for PRI_MI2S_IBIT */
 	clk_pkt.clk.root = 0;
 	clk_pkt.clk.enable = 1;
 	(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_SVC_CMD_SET_PARAM, &clk_pkt,

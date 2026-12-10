@@ -992,6 +992,44 @@ wlan_glink_cmd(uint16_t cmd, uint16_t p1, uint32_t p2)
 	(void)wlan_tx_write(&m, sizeof(m), NULL, 0);
 }
 
+#define GLINK_LCID_DIAG_CNTL  2u
+#define GLINK_LCID_DIAG       3u
+static uint32_t g_diag_cntl_rcid, g_diag_rcid;
+
+static void
+wlan_glink_open_ch(uint16_t lcid, const char *ch_name, uint16_t name_len)
+{
+	struct {
+		struct glink_msg m;
+		char name[16];
+	} __attribute__((packed)) req;
+	uint32_t total = (uint32_t)((8u + name_len + 7u) & ~7u);
+
+	memset(&req, 0, sizeof(req));
+	req.m.cmd = CMD_OPEN;
+	req.m.p1 = lcid;
+	req.m.p2 = name_len;
+	if (name_len <= sizeof(req.name)) {
+		memcpy(req.name, ch_name, name_len);
+	}
+	(void)wlan_tx_write(&req, total, NULL, 0);
+}
+
+static void
+wlan_glink_intents_ch(uint16_t lcid, uint32_t count, uint32_t size)
+{
+	struct {
+		struct glink_msg m;
+		uint32_t pair[2 * GLINK_OUR_INTENTS];
+	} __attribute__((packed)) m = { { CMD_INTENT, lcid, count } };
+
+	for (uint32_t i = 0; i < count && i < GLINK_OUR_INTENTS; i++) {
+		m.pair[2 * i] = size;
+		m.pair[2 * i + 1] = g_next_intent++;
+	}
+	(void)wlan_tx_write(&m, sizeof(struct glink_msg) + 8 * count, NULL, 0);
+}
+
 static void
 wlan_glink_open(void)
 {
@@ -1003,6 +1041,14 @@ wlan_glink_open(void)
 
 	(void)wlan_tx_write(&req, sizeof(req), NULL, 0);
 	g_open_sent = TRUE;
+	/*
+	 * 0754: Proactively open DIAG_CNTL and DIAG channels on APPS<->MODEM
+	 * GLINK and post RX intents so MPSS's diag task does not block and
+	 * trigger dog_hb.c:266 "Task starvation: diag, ping: 4" SSR FATAL
+	 * ~15 s after modem boot.
+	 */
+	wlan_glink_open_ch(GLINK_LCID_DIAG_CNTL, "DIAG_CNTL", 10);
+	wlan_glink_open_ch(GLINK_LCID_DIAG, "DIAG", 5);
 }
 
 static void
@@ -3030,7 +3076,7 @@ cell_pdp_attach_once(void)
 	p.uniqueid_len = 13;
 	p.name = "pdp_ip";
 	p.unit = 0;
-	p.family = IFNET_FAMILY_CELLULAR;
+	p.family = IFNET_FAMILY_ETHERNET;
 	p.type = IFT_CELLULAR;
 	p.output = cell_pdp_output;
 	p.ioctl = cell_pdp_ioctl;
@@ -3423,7 +3469,12 @@ wlan_rx_one(void)
 				wlan_glink_open();
 			}
 		} else {
-			/* 0749: ACK secondary MPSS channels (glink_ssr, DS, DATA*, apr_*) so modem tasks don't block */
+			/* 0749/0754: ACK secondary MPSS channels and track DIAG_CNTL/DIAG rcids */
+			if (wlan_name_eq(name, "DIAG_CNTL")) {
+				g_diag_cntl_rcid = m.p1;
+			} else if (wlan_name_eq(name, "DIAG")) {
+				g_diag_rcid = m.p1;
+			}
 			wlan_glink_cmd(CMD_OPEN_ACK, m.p1, 0);
 		}
 		break;
@@ -3433,6 +3484,8 @@ wlan_rx_one(void)
 		printf("SWEET WLAN: glink OPEN_ACK lcid %u\n", m.p1);
 		if (m.p1 == GLINK_LCID) {
 			g_open_acked = TRUE;
+		} else if (m.p1 == GLINK_LCID_DIAG_CNTL || m.p1 == GLINK_LCID_DIAG) {
+			wlan_glink_intents_ch(m.p1, 4, GLINK_INTENT_SIZE);
 		}
 		break;
 	case CMD_CLOSE:
@@ -3549,15 +3602,20 @@ wlan_rx_one(void)
 		}
 		wlan_rx_advance(n);
 		if (hdr[1] == 0) {
+			uint16_t rx_lcid = GLINK_LCID;
 			if (m.p1 == g_rcid) {
 				wlan_qrtr_rx(g_asm, g_asm_len);
+			} else if (g_diag_cntl_rcid != 0 && m.p1 == g_diag_cntl_rcid) {
+				rx_lcid = GLINK_LCID_DIAG_CNTL;
+			} else if (g_diag_rcid != 0 && m.p1 == g_diag_rcid) {
+				rx_lcid = GLINK_LCID_DIAG;
 			}
 			if (g_features & 1) {
 				wlan_glink_cmd(CMD_RX_DONE_W_REUSE,
-				    GLINK_LCID, m.p2);
+				    rx_lcid, m.p2);
 			} else {
-				wlan_glink_cmd(CMD_RX_DONE, GLINK_LCID, m.p2);
-				wlan_glink_intents(1, GLINK_INTENT_SIZE);
+				wlan_glink_cmd(CMD_RX_DONE, rx_lcid, m.p2);
+				wlan_glink_intents_ch(rx_lcid, 1, GLINK_INTENT_SIZE);
 			}
 		}
 		break;

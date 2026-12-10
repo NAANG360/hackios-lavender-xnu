@@ -1226,6 +1226,10 @@ fat_read_blob(const char *name, uint32_t pa, uint32_t want)
 		if (used == 0 || (used & 0xfffff) == 0) {
 			printf("SWEET MODEM: %s read %u/%u\n", name, off, size);
 		}
+		/* 0754: Yield 5 ms every 256 KiB so HFS+/backboardd never starve on santoni_sdhci_lock */
+		if (used != 0 && (used & 0x3ffff) == 0) {
+			modem_wait(5);
+		}
 		err = emmc_read(MODEM_LBA + fat_cluster_sector(cluster),
 		    fat_spc, bounce);
 		if (err) {

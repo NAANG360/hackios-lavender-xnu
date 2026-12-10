@@ -1,0 +1,163 @@
+From: NAANG360 <79069568+NAANG360@users.noreply.github.com>
+Subject: [PATCH 0754] lavender: fix MPSS diag SSR Wi-Fi drop, pdp_ip0 err=19, modem eMMC UI freeze, and PRI_MI2S_IBIT clock attr
+
+1. drivers/wifi/lavender_wlan.c:
+   - Proactively open DIAG_CNTL (lcid=2) and DIAG (lcid=3) GLINK channels
+     alongside IPCRTR, post RX intents on OPEN_ACK, and route CMD_RX_DONE
+     using the channel's own lcid instead of hardcoding GLINK_LCID so MPSS's
+     diag task stops starving (dog_hb.c:266 Task starvation: diag) and en0
+     Wi-Fi stays alive permanently.
+   - Use IFNET_FAMILY_ETHERNET (with IFT_CELLULAR) for pdp_ip0 so
+     ifnet_attach succeeds instead of failing with err=19 (missing family 15).
+2. drivers/wifi/lavender_modem.c:
+   - Yield 5 ms every 256 KiB during the 123 MiB MODEM.B02..B29 eMMC load so
+     santoni_sdhci_lock does not starve HFS+/backboardd/launchd and freeze UI.
+3. drivers/audio/lavender_audio.c:
+   - Use Q6AFE_LPASS_CLK_ATTRIBUTE_COUPLE_NO (1) for AFE_CLK_PRI_MI2S_IBIT
+     (0x100) instead of INVERT_COUPLE_NO (4) so PRI_MI2S_RX clocks cleanly.
+---
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -992,6 +992,44 @@
+ 	(void)wlan_tx_write(&m, sizeof(m), NULL, 0);
+ }
+ 
++#define GLINK_LCID_DIAG_CNTL  2u
++#define GLINK_LCID_DIAG       3u
++static uint32_t g_diag_cntl_rcid, g_diag_rcid;
++
++static void
++wlan_glink_open_ch(uint16_t lcid, const char *ch_name, uint16_t name_len)
++{
++	struct {
++		struct glink_msg m;
++		char name[16];
++	} __attribute__((packed)) req;
++	uint32_t total = (uint32_t)((8u + name_len + 7u) & ~7u);
++
++	memset(&req, 0, sizeof(req));
++	req.m.cmd = CMD_OPEN;
++	req.m.p1 = lcid;
++	req.m.p2 = name_len;
++	if (name_len <= sizeof(req.name)) {
++		memcpy(req.name, ch_name, name_len);
++	}
++	(void)wlan_tx_write(&req, total, NULL, 0);
++}
++
++static void
++wlan_glink_intents_ch(uint16_t lcid, uint32_t count, uint32_t size)
++{
++	struct {
++		struct glink_msg m;
++		uint32_t pair[2 * GLINK_OUR_INTENTS];
++	} __attribute__((packed)) m = { { CMD_INTENT, lcid, count } };
++
++	for (uint32_t i = 0; i < count && i < GLINK_OUR_INTENTS; i++) {
++		m.pair[2 * i] = size;
++		m.pair[2 * i + 1] = g_next_intent++;
++	}
++	(void)wlan_tx_write(&m, sizeof(struct glink_msg) + 8 * count, NULL, 0);
++}
++
+ static void
+ wlan_glink_open(void)
+ {
+@@ -1003,6 +1041,14 @@
+ 
+ 	(void)wlan_tx_write(&req, sizeof(req), NULL, 0);
+ 	g_open_sent = TRUE;
++	/*
++	 * 0754: Proactively open DIAG_CNTL and DIAG channels on APPS<->MODEM
++	 * GLINK and post RX intents so MPSS's diag task does not block and
++	 * trigger dog_hb.c:266 "Task starvation: diag, ping: 4" SSR FATAL
++	 * ~15 s after modem boot.
++	 */
++	wlan_glink_open_ch(GLINK_LCID_DIAG_CNTL, "DIAG_CNTL", 10);
++	wlan_glink_open_ch(GLINK_LCID_DIAG, "DIAG", 5);
+ }
+ 
+ static void
+@@ -3030,7 +3076,7 @@
+ 	p.uniqueid_len = 13;
+ 	p.name = "pdp_ip";
+ 	p.unit = 0;
+-	p.family = IFNET_FAMILY_CELLULAR;
++	p.family = IFNET_FAMILY_ETHERNET;
+ 	p.type = IFT_CELLULAR;
+ 	p.output = cell_pdp_output;
+ 	p.ioctl = cell_pdp_ioctl;
+@@ -3423,7 +3469,12 @@
+ 				wlan_glink_open();
+ 			}
+ 		} else {
+-			/* 0749: ACK secondary MPSS channels (glink_ssr, DS, DATA*, apr_*) so modem tasks don't block */
++			/* 0749/0754: ACK secondary MPSS channels and track DIAG_CNTL/DIAG rcids */
++			if (wlan_name_eq(name, "DIAG_CNTL")) {
++				g_diag_cntl_rcid = m.p1;
++			} else if (wlan_name_eq(name, "DIAG")) {
++				g_diag_rcid = m.p1;
++			}
+ 			wlan_glink_cmd(CMD_OPEN_ACK, m.p1, 0);
+ 		}
+ 		break;
+@@ -3433,6 +3484,8 @@
+ 		printf("SWEET WLAN: glink OPEN_ACK lcid %u\n", m.p1);
+ 		if (m.p1 == GLINK_LCID) {
+ 			g_open_acked = TRUE;
++		} else if (m.p1 == GLINK_LCID_DIAG_CNTL || m.p1 == GLINK_LCID_DIAG) {
++			wlan_glink_intents_ch(m.p1, 4, GLINK_INTENT_SIZE);
+ 		}
+ 		break;
+ 	case CMD_CLOSE:
+@@ -3549,15 +3602,20 @@
+ 		}
+ 		wlan_rx_advance(n);
+ 		if (hdr[1] == 0) {
++			uint16_t rx_lcid = GLINK_LCID;
+ 			if (m.p1 == g_rcid) {
+ 				wlan_qrtr_rx(g_asm, g_asm_len);
++			} else if (g_diag_cntl_rcid != 0 && m.p1 == g_diag_cntl_rcid) {
++				rx_lcid = GLINK_LCID_DIAG_CNTL;
++			} else if (g_diag_rcid != 0 && m.p1 == g_diag_rcid) {
++				rx_lcid = GLINK_LCID_DIAG;
+ 			}
+ 			if (g_features & 1) {
+ 				wlan_glink_cmd(CMD_RX_DONE_W_REUSE,
+-				    GLINK_LCID, m.p2);
++				    rx_lcid, m.p2);
+ 			} else {
+-				wlan_glink_cmd(CMD_RX_DONE, GLINK_LCID, m.p2);
+-				wlan_glink_intents(1, GLINK_INTENT_SIZE);
++				wlan_glink_cmd(CMD_RX_DONE, rx_lcid, m.p2);
++				wlan_glink_intents_ch(rx_lcid, 1, GLINK_INTENT_SIZE);
+ 			}
+ 		}
+ 		break;
+diff --git a/bsd/dev/lavender_modem.c b/bsd/dev/lavender_modem.c
+--- a/bsd/dev/lavender_modem.c
++++ b/bsd/dev/lavender_modem.c
+@@ -1226,6 +1226,10 @@
+ 		if (used == 0 || (used & 0xfffff) == 0) {
+ 			printf("SWEET MODEM: %s read %u/%u\n", name, off, size);
+ 		}
++		/* 0754: Yield 5 ms every 256 KiB so HFS+/backboardd never starve on santoni_sdhci_lock */
++		if (used != 0 && (used & 0x3ffff) == 0) {
++			modem_wait(5);
++		}
+ 		err = emmc_read(MODEM_LBA + fat_cluster_sector(cluster),
+ 		    fat_spc, bounce);
+ 		if (err) {
+diff --git a/bsd/dev/lavender_audio.c b/bsd/dev/lavender_audio.c
+--- a/bsd/dev/lavender_audio.c
++++ b/bsd/dev/lavender_audio.c
+@@ -2966,7 +2966,7 @@
+ 	clk_pkt.clk.version = 1;
+ 	clk_pkt.clk.id = audio_use_pri_mi2s ? AFE_CLK_PRI_MI2S_IBIT : AFE_CLK_INT0_MI2S_IBIT;
+ 	clk_pkt.clk.hz = 48000 * 16 * 2;
+-	clk_pkt.clk.attribute = 4;      /* INVERT_COUPLE_NO */
++	clk_pkt.clk.attribute = audio_use_pri_mi2s ? 1u : 4u; /* 0754: COUPLE_NO for PRI_MI2S_IBIT */
+ 	clk_pkt.clk.root = 0;
+ 	clk_pkt.clk.enable = 1;
+ 	(void)glink_send_apr_pkt(APR_SVC_AFE, 1, 0, AFE_SVC_CMD_SET_PARAM, &clk_pkt,
