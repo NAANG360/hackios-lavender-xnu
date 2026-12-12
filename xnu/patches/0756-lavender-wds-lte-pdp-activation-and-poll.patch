@@ -1,0 +1,217 @@
+From: NAANG360 <79069568+NAANG360@users.noreply.github.com>
+Subject: [PATCH 0756] lavender: add QMI WDS LTE PDP-context activation, IPv4/GW/DNS/MTU runtime negotiation, and auto-retry poll
+
+1. drivers/wifi/lavender_wlan.c:
+   - Add cell_qmi_send_tlv() for QMI requests with TLV payloads.
+   - Implement WDS_SET_CLIENT_IP_FAMILY_PREF (0x004D),
+     WDS_START_NETWORK_INTERFACE (0x0020), and WDS_GET_RUNTIME_SETTINGS
+     (0x002D) to bring up a real LTE IPv4 PDP context on MPSS, capture the
+     carrier-assigned IPv4 address, gateway, subnet mask, primary/secondary
+     DNS, and apply the negotiated MTU to pdp_ip0.
+   - Add a non-blocking 5 s cell_poll() tick inside wlan_glink_poll() to
+     re-poll UIM/NAS until SIM registration completes, then automatically
+     bring up the WDS LTE data call.
+   - Extend /dev/lavender-cell & /dev/dlci.spi-baseband.{0,extra_0} with
+     AT+CGPADDR, AT+CGACT?, AT+CGACT=1,1, and live IPv4 in AT+CGDCONT?.
+---
+diff --git a/bsd/dev/lavender_wlan.c b/bsd/dev/lavender_wlan.c
+--- a/bsd/dev/lavender_wlan.c
++++ b/bsd/dev/lavender_wlan.c
+@@ -2965,25 +2965,79 @@
+ 	uint8_t reg_state;      /* 0=not reg, 1=registered */
+ 	uint16_t mcc, mnc;
+ 	int8_t rssi_dbm;
++	uint32_t wds_handle;
++	uint32_t ipv4_addr;     /* host order from QMI WDS TLV 0x1e */
++	uint32_t ipv4_gw;       /* host order from QMI WDS TLV 0x20 */
++	uint32_t ipv4_mask;     /* host order from QMI WDS TLV 0x21 */
++	uint32_t ipv4_dns1;     /* host order from QMI WDS TLV 0x15 */
++	uint32_t ipv4_dns2;     /* host order from QMI WDS TLV 0x16 */
++	uint32_t pdp_mtu;
++	boolean_t wds_starting;
++	uint32_t last_poll_ms;
+ 	char at_reply[256];
+ 	uint32_t at_reply_len;
+ } cell_st;
+ 
+ static void
+-cell_qmi_send_empty(uint32_t src_port, uint32_t node, uint32_t port, uint16_t msg_id)
+-{
+-	uint8_t pkt[7];
++cell_qmi_send_tlv(uint32_t src_port, uint32_t node, uint32_t port,
++    uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len)
++{
++	uint8_t pkt[128];
+ 	uint16_t txn = ++cell_st.txn;
+-	uint16_t plen = 0;
+-
+-	if (port == 0) {
++
++	if (port == 0 || (uint32_t)tlv_len + 7u > sizeof(pkt)) {
+ 		return;
+ 	}
+ 	pkt[0] = QMI_REQ;
+ 	memcpy(pkt + 1, &txn, 2);
+ 	memcpy(pkt + 3, &msg_id, 2);
+-	memcpy(pkt + 5, &plen, 2);
+-	(void)wlan_qrtr_send(QRTR_TYPE_DATA, src_port, node, port, pkt, sizeof(pkt));
++	memcpy(pkt + 5, &tlv_len, 2);
++	if (tlv_len > 0 && tlvs != NULL) {
++		memcpy(pkt + 7, tlvs, tlv_len);
++	}
++	(void)wlan_qrtr_send(QRTR_TYPE_DATA, src_port, node, port, pkt, 7u + tlv_len);
++}
++
++static void
++cell_qmi_send_empty(uint32_t src_port, uint32_t node, uint32_t port, uint16_t msg_id)
++{
++	cell_qmi_send_tlv(src_port, node, port, msg_id, NULL, 0);
++}
++
++static void
++cell_wds_query_runtime(void)
++{
++	/* WDS_GET_RUNTIME_SETTINGS (0x002D), TLV 0x10 = req_settings bitmask */
++	uint8_t tlv[7];
++	uint32_t mask = 0x00002318u; /* DNS(0x10) + IP(0x100) + GW(0x200) + MTU(0x2000) */
++
++	if (cell_st.wds_port == 0) {
++		return;
++	}
++	tlv[0] = 0x10u;
++	tlv[1] = 4u;
++	tlv[2] = 0u;
++	memcpy(tlv + 3, &mask, 4);
++	cell_qmi_send_tlv(PORT_CELL_WDS, cell_st.wds_node, cell_st.wds_port,
++	    0x002du, tlv, sizeof(tlv));
++}
++
++static void
++cell_wds_start_call(void)
++{
++	uint8_t fam_tlv[4] = { 0x01u, 1u, 0u, 4u };  /* IPv4 = 4 */
++	uint8_t start_tlv[4] = { 0x19u, 1u, 0u, 4u }; /* TLV 0x19 IP family pref = IPv4 */
++
++	if (cell_st.wds_port == 0 || cell_st.wds_handle != 0 || cell_st.wds_starting) {
++		return;
++	}
++	cell_st.wds_starting = TRUE;
++	printf("SWEET CELL: WDS starting LTE IPv4 PDP context on %u:%x\n",
++	    cell_st.wds_node, cell_st.wds_port);
++	cell_qmi_send_tlv(PORT_CELL_WDS, cell_st.wds_node, cell_st.wds_port,
++	    0x004du, fam_tlv, sizeof(fam_tlv));
++	cell_qmi_send_tlv(PORT_CELL_WDS, cell_st.wds_node, cell_st.wds_port,
++	    0x0020u, start_tlv, sizeof(start_tlv));
+ }
+ 
+ static const uint8_t *
+@@ -3065,6 +3119,53 @@
+ 		} else if (msg_id == 0x0020u && (v = cell_tlv_find(d, len, 0x01u, &tlen)) != NULL && tlen >= 1) {
+ 			cell_st.rssi_dbm = (int8_t)v[0];
+ 			printf("SWEET CELL: NAS rssi=%d dBm\n", (int)cell_st.rssi_dbm);
++		}
++	} else if (dst_port == PORT_CELL_WDS) {
++		if (msg_id == 0x0020u) {
++			uint16_t res = 0, err_code = 0;
++			cell_st.wds_starting = FALSE;
++			if ((v = cell_tlv_find(d, len, 0x02u, &tlen)) != NULL && tlen >= 4) {
++				memcpy(&res, v, 2);
++				memcpy(&err_code, v + 2, 2);
++			}
++			if (res == 0 && (v = cell_tlv_find(d, len, 0x01u, &tlen)) != NULL && tlen >= 4) {
++				memcpy(&cell_st.wds_handle, v, 4);
++				printf("SWEET CELL: *** WDS LTE data call UP handle=0x%08x ***\n",
++				    cell_st.wds_handle);
++				cell_wds_query_runtime();
++			} else {
++				printf("SWEET CELL: WDS start_net_if res=%u err=0x%04x\n", res, err_code);
++			}
++		} else if (msg_id == 0x002du) {
++			if ((v = cell_tlv_find(d, len, 0x1eu, &tlen)) != NULL && tlen >= 4) {
++				memcpy(&cell_st.ipv4_addr, v, 4);
++			}
++			if ((v = cell_tlv_find(d, len, 0x20u, &tlen)) != NULL && tlen >= 4) {
++				memcpy(&cell_st.ipv4_gw, v, 4);
++			}
++			if ((v = cell_tlv_find(d, len, 0x21u, &tlen)) != NULL && tlen >= 4) {
++				memcpy(&cell_st.ipv4_mask, v, 4);
++			}
++			if ((v = cell_tlv_find(d, len, 0x15u, &tlen)) != NULL && tlen >= 4) {
++				memcpy(&cell_st.ipv4_dns1, v, 4);
++			}
++			if ((v = cell_tlv_find(d, len, 0x16u, &tlen)) != NULL && tlen >= 4) {
++				memcpy(&cell_st.ipv4_dns2, v, 4);
++			}
++			if ((v = cell_tlv_find(d, len, 0x29u, &tlen)) != NULL && tlen >= 4) {
++				memcpy(&cell_st.pdp_mtu, v, 4);
++				if (cell_st.pdp_ifp != NULL && cell_st.pdp_mtu >= 576 && cell_st.pdp_mtu <= 1500) {
++					(void)ifnet_set_mtu(cell_st.pdp_ifp, cell_st.pdp_mtu);
++				}
++			}
++			printf("SWEET CELL: *** WDS IPv4 %u.%u.%u.%u gw %u.%u.%u.%u dns %u.%u.%u.%u mtu %u ***\n",
++			    (cell_st.ipv4_addr >> 24) & 0xffu, (cell_st.ipv4_addr >> 16) & 0xffu,
++			    (cell_st.ipv4_addr >> 8) & 0xffu, cell_st.ipv4_addr & 0xffu,
++			    (cell_st.ipv4_gw >> 24) & 0xffu, (cell_st.ipv4_gw >> 16) & 0xffu,
++			    (cell_st.ipv4_gw >> 8) & 0xffu, cell_st.ipv4_gw & 0xffu,
++			    (cell_st.ipv4_dns1 >> 24) & 0xffu, (cell_st.ipv4_dns1 >> 16) & 0xffu,
++			    (cell_st.ipv4_dns1 >> 8) & 0xffu, cell_st.ipv4_dns1 & 0xffu,
++			    cell_st.pdp_mtu);
+ 		}
+ 	} else if (dst_port == PORT_CELL_IPA) {
+ 		cell_st.ipa_ready = TRUE;
+@@ -3224,7 +3325,21 @@
+ 		    "\r\n+CEREG: 0,%u\r\n\r\nOK\r\n", cell_st.reg_state == 1 ? 1u : 0u);
+ 	} else if (strncmp(cmd, "AT+CGDCONT?", 11) == 0) {
+ 		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
+-		    "\r\n+CGDCONT: 1,\"IPV4V6\",\"internet\",\"0.0.0.0\",0,0\r\n\r\nOK\r\n");
++		    "\r\n+CGDCONT: 1,\"IPV4V6\",\"internet\",\"%u.%u.%u.%u\",0,0\r\n\r\nOK\r\n",
++		    (cell_st.ipv4_addr >> 24) & 0xffu, (cell_st.ipv4_addr >> 16) & 0xffu,
++		    (cell_st.ipv4_addr >> 8) & 0xffu, cell_st.ipv4_addr & 0xffu);
++	} else if (strncmp(cmd, "AT+CGPADDR", 10) == 0) {
++		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
++		    "\r\n+CGPADDR: 1,\"%u.%u.%u.%u\"\r\n\r\nOK\r\n",
++		    (cell_st.ipv4_addr >> 24) & 0xffu, (cell_st.ipv4_addr >> 16) & 0xffu,
++		    (cell_st.ipv4_addr >> 8) & 0xffu, cell_st.ipv4_addr & 0xffu);
++	} else if (strncmp(cmd, "AT+CGACT?", 9) == 0) {
++		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
++		    "\r\n+CGACT: 1,%u\r\n\r\nOK\r\n", cell_st.wds_handle != 0 ? 1u : 0u);
++	} else if (strncmp(cmd, "AT+CGACT=1", 10) == 0) {
++		cell_wds_start_call();
++		cell_st.at_reply_len = (uint32_t)snprintf(cell_st.at_reply, sizeof(cell_st.at_reply),
++		    "\r\nOK\r\n");
+ 	} else if (strncmp(cmd, "AT+POLL", 7) == 0) {
+ 		cell_qmi_send_empty(PORT_CELL_UIM, cell_st.uim_node, cell_st.uim_port, 0x002fu);
+ 		cell_qmi_send_empty(PORT_CELL_NAS, cell_st.nas_node, cell_st.nas_port, 0x0024u);
+@@ -3693,11 +3808,32 @@
+ }
+ 
+ static void
++cell_poll(unsigned ms)
++{
++	if (ms - cell_st.last_poll_ms < 5000u) {
++		return;
++	}
++	cell_st.last_poll_ms = ms;
++	if (cell_st.uim_port != 0 && cell_st.sim_state != 1) {
++		cell_qmi_send_empty(PORT_CELL_UIM, cell_st.uim_node, cell_st.uim_port, 0x002fu);
++	}
++	if (cell_st.nas_port != 0 && cell_st.reg_state != 1) {
++		cell_qmi_send_empty(PORT_CELL_NAS, cell_st.nas_node, cell_st.nas_port, 0x0024u);
++		cell_qmi_send_empty(PORT_CELL_NAS, cell_st.nas_node, cell_st.nas_port, 0x0020u);
++	}
++	if (cell_st.reg_state == 1 && cell_st.wds_port != 0 &&
++	    cell_st.wds_handle == 0 && !cell_st.wds_starting) {
++		cell_wds_start_call();
++	}
++}
++
++static void
+ wlan_glink_poll(unsigned ms)
+ {
+ 	g_ms = ms;
+ 	wlan_tftp_tick(ms);
+ 	wlan_glink_ctl_flush();
++	cell_poll(ms);
+ 	if (g_desc != NULL) {
+ 		uint32_t d0 = g_desc[0], d1 = g_desc[1], d2 = g_desc[2];
+ 		uint32_t d3 = g_desc[3];
