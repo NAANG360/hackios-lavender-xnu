@@ -2780,11 +2780,14 @@ audio_max98927_init(vm_offset_t sda, vm_offset_t scl)
 	for (i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
 		ok += (unsigned)spa_i2c_write_reg16(sda, scl, 0x3au, seq[i].reg, seq[i].val);
 	}
-	printf("SWEET AUDIO: MAX98927 (0x3a) rev=0x%02x init %u/%lu writes OK -> routing PRI_MI2S_RX\n",
-	    rev, ok, (unsigned long)(sizeof(seq) / sizeof(seq[0])));
-	if (ok == sizeof(seq) / sizeof(seq[0])) {
+	if (rev >= 0x40u && rev <= 0x4fu && ok == sizeof(seq) / sizeof(seq[0])) {
+		printf("SWEET AUDIO: MAX98927 (0x3a) rev=0x%02x init %u/%lu writes OK -> routing PRI_MI2S_RX\n",
+		    rev, ok, (unsigned long)(sizeof(seq) / sizeof(seq[0])));
 		audio_use_pri_mi2s = 1;
 		audio_pri_mi2s_pinctrl();
+	} else {
+		printf("SWEET AUDIO: 0x3a rev=0x%02x (not MAX98927 0x40..0x4f) -> keeping PM660L INT0_MI2S_RX (0x102e)\n",
+		    rev);
 	}
 }
 

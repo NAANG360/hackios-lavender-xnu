@@ -994,7 +994,37 @@ wlan_glink_cmd(uint16_t cmd, uint16_t p1, uint32_t p2)
 
 #define GLINK_LCID_DIAG_CNTL  2u
 #define GLINK_LCID_DIAG       3u
-static uint32_t g_diag_cntl_rcid, g_diag_rcid;
+#define GLINK_LCID_DIAG_CMD   4u
+static uint32_t g_diag_cntl_rcid, g_diag_rcid, g_diag_cmd_rcid;
+static uint32_t g_diag_cntl_ri_id;
+static boolean_t g_diag_cntl_ri_valid;
+
+static void
+wlan_diag_send_feature(void)
+{
+	struct {
+		struct glink_msg m;
+		uint32_t chunk, left;
+		uint32_t cmd_type, data_len, mask_len;
+		uint8_t  mask[4];
+	} __attribute__((packed)) pkt;
+
+	if (!g_diag_cntl_ri_valid) {
+		return;
+	}
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.m.cmd = CMD_TX_DATA;
+	pkt.m.p1 = GLINK_LCID_DIAG_CNTL;
+	pkt.m.p2 = g_diag_cntl_ri_id;
+	pkt.chunk = 14u;
+	pkt.left = 0u;
+	pkt.cmd_type = 11u; /* DIAG_CTRL_MSG_FEATURE */
+	pkt.data_len = 6u;
+	pkt.mask_len = 2u;
+	g_diag_cntl_ri_valid = FALSE;
+	(void)wlan_tx_write(&pkt, 16u + 16u, NULL, 0);
+	printf("SWEET WLAN: DIAG_CNTL replied DIAG_CTRL_MSG_FEATURE\n");
+}
 
 static void
 wlan_glink_open_ch(uint16_t lcid, const char *ch_name, uint16_t name_len)
@@ -1049,6 +1079,7 @@ wlan_glink_open(void)
 	 */
 	wlan_glink_open_ch(GLINK_LCID_DIAG_CNTL, "DIAG_CNTL", 10);
 	wlan_glink_open_ch(GLINK_LCID_DIAG, "DIAG", 5);
+	wlan_glink_open_ch(GLINK_LCID_DIAG_CMD, "DIAG_CMD", 9);
 }
 
 static void
@@ -3474,6 +3505,8 @@ wlan_rx_one(void)
 				g_diag_cntl_rcid = m.p1;
 			} else if (wlan_name_eq(name, "DIAG")) {
 				g_diag_rcid = m.p1;
+			} else if (wlan_name_eq(name, "DIAG_CMD")) {
+				g_diag_cmd_rcid = m.p1;
 			}
 			wlan_glink_cmd(CMD_OPEN_ACK, m.p1, 0);
 		}
@@ -3484,7 +3517,8 @@ wlan_rx_one(void)
 		printf("SWEET WLAN: glink OPEN_ACK lcid %u\n", m.p1);
 		if (m.p1 == GLINK_LCID) {
 			g_open_acked = TRUE;
-		} else if (m.p1 == GLINK_LCID_DIAG_CNTL || m.p1 == GLINK_LCID_DIAG) {
+		} else if (m.p1 == GLINK_LCID_DIAG_CNTL || m.p1 == GLINK_LCID_DIAG ||
+		    m.p1 == GLINK_LCID_DIAG_CMD) {
 			wlan_glink_intents_ch(m.p1, 4, GLINK_INTENT_SIZE);
 		}
 		break;
@@ -3507,6 +3541,10 @@ wlan_rx_one(void)
 
 			wlan_rx_peek(8 + 8 * i, pair, 8);
 			if (m.p1 != g_rcid) {
+				if (g_diag_cntl_rcid != 0 && m.p1 == g_diag_cntl_rcid && pair[0] >= 16u) {
+					g_diag_cntl_ri_id = pair[1];
+					g_diag_cntl_ri_valid = TRUE;
+				}
 				continue;
 			}
 			/*
@@ -3558,6 +3596,15 @@ wlan_rx_one(void)
 		if (m.p1 == g_rcid) {
 			wlan_glink_intents(1, MAX(m.p2, GLINK_INTENT_SIZE));
 			wlan_glink_cmd(CMD_RX_INTENT_REQ_ACK, GLINK_LCID, 1);
+		} else if (g_diag_cntl_rcid != 0 && m.p1 == g_diag_cntl_rcid) {
+			wlan_glink_intents_ch(GLINK_LCID_DIAG_CNTL, 1, MAX(m.p2, GLINK_INTENT_SIZE));
+			wlan_glink_cmd(CMD_RX_INTENT_REQ_ACK, GLINK_LCID_DIAG_CNTL, 1);
+		} else if (g_diag_rcid != 0 && m.p1 == g_diag_rcid) {
+			wlan_glink_intents_ch(GLINK_LCID_DIAG, 1, MAX(m.p2, GLINK_INTENT_SIZE));
+			wlan_glink_cmd(CMD_RX_INTENT_REQ_ACK, GLINK_LCID_DIAG, 1);
+		} else if (g_diag_cmd_rcid != 0 && m.p1 == g_diag_cmd_rcid) {
+			wlan_glink_intents_ch(GLINK_LCID_DIAG_CMD, 1, MAX(m.p2, GLINK_INTENT_SIZE));
+			wlan_glink_cmd(CMD_RX_INTENT_REQ_ACK, GLINK_LCID_DIAG_CMD, 1);
 		} else {
 			/* 0750: reject intent req on unowned secondary channels cleanly */
 			wlan_glink_cmd(CMD_RX_INTENT_REQ_ACK, m.p1, 0);
@@ -3607,8 +3654,13 @@ wlan_rx_one(void)
 				wlan_qrtr_rx(g_asm, g_asm_len);
 			} else if (g_diag_cntl_rcid != 0 && m.p1 == g_diag_cntl_rcid) {
 				rx_lcid = GLINK_LCID_DIAG_CNTL;
+				if (g_asm_len >= 8u && g_asm[0] == 11u && g_asm[1] == 0u && g_asm[2] == 0u && g_asm[3] == 0u) {
+					wlan_diag_send_feature();
+				}
 			} else if (g_diag_rcid != 0 && m.p1 == g_diag_rcid) {
 				rx_lcid = GLINK_LCID_DIAG;
+			} else if (g_diag_cmd_rcid != 0 && m.p1 == g_diag_cmd_rcid) {
+				rx_lcid = GLINK_LCID_DIAG_CMD;
 			}
 			if (g_features & 1) {
 				wlan_glink_cmd(CMD_RX_DONE_W_REUSE,
